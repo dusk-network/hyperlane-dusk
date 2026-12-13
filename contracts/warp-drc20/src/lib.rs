@@ -50,11 +50,12 @@ mod warp_drc20 {
     use alloc::vec::Vec;
     use dusk_core::abi::{self, ContractId, CONTRACT_ID_BYTES};
     use dusk_core::signatures::bls::PublicKey as AccountPublicKey;
-    use dusk_core::transfer::{ContractToContract, TRANSFER_CONTRACT};
+    use dusk_core::transfer::{ContractToContract, ReceiveFromContract, TRANSFER_CONTRACT};
 
     use dusk_bytes::Serializable;
 
     use hyperlane_dusk_types::caller;
+    use hyperlane_dusk_types::contract_transfer;
     use hyperlane_dusk_types::drc20::{
         self, account_id, Account, AccountId, Allowance, ApproveCall, BalanceOf, TransferCall,
         TransferFromCall,
@@ -62,7 +63,7 @@ mod warp_drc20 {
     use hyperlane_dusk_types::events;
     use hyperlane_dusk_types::message;
     use hyperlane_dusk_types::token_message;
-    use hyperlane_dusk_types::{MessageId, H256};
+    use hyperlane_dusk_types::{MessageId, RouteType, H256};
 
     /// Zero contract ID used as "no contract set".
     const ZERO_CONTRACT: ContractId = ContractId::from_bytes([0u8; CONTRACT_ID_BYTES]);
@@ -97,6 +98,20 @@ mod warp_drc20 {
     /// The most memory adding an allowance can grow this contract by: the
     /// owners' map, and the first node of the owner's own map of spenders.
     const NEW_ALLOWANCE_MEMORY_BOUND: u64 = (MAX_NODES_PER_INSERT + 1) * WASM_PAGE_BYTES;
+
+    /// An outbound transfer, validated and quoted (see
+    /// [`WarpDrc20::quote_outbound`]).
+    struct Outbound {
+        destination: u32,
+        router: H256,
+        recipient: H256,
+        amount: u64,
+        body: Vec<u8>,
+        /// What the Mailbox charges for the dispatch.
+        fee: u64,
+        /// The route's Mailbox credit when the transfer was quoted.
+        credit_before: u64,
+    }
 
     // =====================================================================
     // State
@@ -283,7 +298,8 @@ mod warp_drc20 {
             self.pending_total
         }
 
-        /// Deployment compatibility version. Version 8 drops
+        /// Deployment compatibility version. Version 9 adds
+        /// `transfer_remote_from_contract` and `route_type`. Version 8 drops
         /// `register_account`, holds an owner to 64 allowances, stops
         /// transfers to new holders and approvals of new spenders at 3 GiB
         /// of memory, refuses transfers to the zero account, and adds
@@ -294,7 +310,13 @@ mod warp_drc20 {
         /// `claim_pending_for`.
         #[allow(clippy::unused_self)] // Contract queries are instance methods in the Dusk ABI.
         pub fn state_version(&self) -> u32 {
-            8
+            9
+        }
+
+        /// Warp route type ([`RouteType::Synthetic`]).
+        #[allow(clippy::unused_self)] // Contract queries are instance methods in the Dusk ABI.
+        pub fn route_type(&self) -> u8 {
+            RouteType::Synthetic as u8
         }
 
         // =================================================================
@@ -403,75 +425,69 @@ mod warp_drc20 {
         /// Send tokens to a remote chain.
         ///
         /// Burns `amount` from the caller and dispatches a Hyperlane message
-        /// to the enrolled router on the destination domain.
+        /// to the enrolled router on the destination domain. The dispatch
+        /// fee is the transaction's deposit, which only a transaction's own
+        /// call can claim: a contract can call this only when the fee is
+        /// zero, and otherwise uses [`Self::transfer_remote_from_contract`].
         pub fn transfer_remote(
             &mut self,
             destination: u32,
             recipient: H256,
             amount: u64,
         ) -> MessageId {
-            assert!(amount > 0, "WarpDrc20: amount must be > 0");
+            let outbound = self.quote_outbound(destination, recipient, amount);
+            // Claim the caller's exact Moonlight deposit.
+            if outbound.fee > 0 {
+                let _: () = abi::call(TRANSFER_CONTRACT, "deposit", &outbound.fee)
+                    .expect("WarpDrc20: dispatch fee deposit failed");
+            }
+            self.dispatch_outbound(outbound, drc20::sender_account())
+        }
+
+        /// Send a contract's tokens to a remote chain, with the dispatch fee
+        /// it sends along.
+        ///
+        /// A contract calls the transfer contract's `contract_to_contract`
+        /// with this route as `contract`, this function as `fn_name`, the
+        /// payload of [`contract_transfer`] (destination, recipient and
+        /// amount) as `data`, and a `value` of exactly the fee
+        /// [`Self::quote_transfer_remote`] returns. The transfer contract
+        /// returns nothing, so the caller reads the Mailbox `nonce` before the
+        /// call, checks that it increased by 1 afterwards, and reads
+        /// `dispatched_id` at that pre-call nonce. With a fee of zero the
+        /// transfer contract still requires an existing balance entry for the
+        /// caller, so a contract without one calls [`Self::transfer_remote`]
+        /// instead.
+        ///
+        /// Only that callback is accepted, with the calling contract as the
+        /// source it declares; a transaction's own call reverts.
+        ///
+        /// This burns `amount` of the calling contract's own tokens with no
+        /// allowance: the call is the contract's authorization, as its call
+        /// to `transfer_remote` would be. A contract that lets someone else
+        /// choose the target, function and data of a `contract_to_contract`
+        /// transfer it makes lets them bridge its tokens away. The payload's
+        /// tag and exact length keep data meant for another callback from
+        /// being read as a transfer, and the destination must have an
+        /// enrolled router.
+        pub fn transfer_remote_from_contract(&mut self, transfer: ReceiveFromContract) {
+            let request =
+                contract_transfer::authenticated_contract_transfer(&transfer, self.mailbox);
+            let outbound =
+                self.quote_outbound(request.destination, request.recipient, request.amount);
             assert!(
-                recipient != [0u8; 32],
-                "WarpDrc20: recipient cannot be zero"
+                transfer.value == outbound.fee,
+                "WarpDrc20: value must equal the dispatch fee"
             );
-            // Look up enrolled router
-            let router = *self
-                .enrolled_routers
-                .get(&destination)
-                .expect("WarpDrc20: no router enrolled for destination");
-
-            // Encode token message body
-            let body = token_message::encode(recipient, amount);
-            let credit_before = self.dispatch_credit();
-            let dispatch_fee = self.quote_dispatch(destination, router, body.clone());
-            self.collect_and_forward_dispatch_fee(dispatch_fee);
-
-            // Burn tokens from sender only after the fee contribution is
-            // authenticated. Any later failure rolls the whole call back.
-            self.burn(drc20::sender_account(), amount);
-
-            // Dispatch via Mailbox
-            let message_id: MessageId = abi::call(
-                self.mailbox,
-                "dispatch",
-                &(destination, router, body, Vec::<u8>::new(), self.hook),
-            )
-            .expect("WarpDrc20: dispatch failed");
-            assert_eq!(
-                self.dispatch_credit(),
-                credit_before,
-                "WarpDrc20: dispatch must consume only caller-funded credit"
-            );
-
-            abi::emit(
-                events::SentTransferRemote::TOPIC,
-                events::SentTransferRemote {
-                    destination,
-                    recipient,
-                    amount,
-                },
-            );
-
-            message_id
+            // The transfer contract is this frame's caller, so the holder is
+            // the contract it names, never `drc20::sender_account()`.
+            self.dispatch_outbound(outbound, Account::Contract(transfer.contract));
         }
 
         /// Quote the native-DUSK fee that must accompany `transfer_remote`.
         pub fn quote_transfer_remote(&self, destination: u32, recipient: H256, amount: u64) -> u64 {
-            assert!(amount > 0, "WarpDrc20: amount must be > 0");
-            assert!(
-                recipient != [0u8; 32],
-                "WarpDrc20: recipient cannot be zero"
-            );
-            let router = self
-                .enrolled_routers
-                .get(&destination)
-                .expect("WarpDrc20: no router enrolled for destination");
-            self.quote_dispatch(
-                destination,
-                *router,
-                token_message::encode(recipient, amount),
-            )
+            let (router, body) = self.outbound_message(destination, recipient, amount);
+            self.quote_dispatch(destination, router, body)
         }
 
         // =================================================================
@@ -676,18 +692,87 @@ mod warp_drc20 {
             .expect("WarpDrc20: dispatch quote failed")
         }
 
-        /// Claim the caller's exact Moonlight deposit and forward it to Mailbox.
-        fn collect_and_forward_dispatch_fee(&self, fee: u64) {
+        /// Check an outbound transfer and return the router it goes to and
+        /// its message body.
+        fn outbound_message(
+            &self,
+            destination: u32,
+            recipient: H256,
+            amount: u64,
+        ) -> (H256, Vec<u8>) {
+            assert!(amount > 0, "WarpDrc20: amount must be > 0");
+            assert!(
+                recipient != [0u8; 32],
+                "WarpDrc20: recipient cannot be zero"
+            );
+            let router = *self
+                .enrolled_routers
+                .get(&destination)
+                .expect("WarpDrc20: no router enrolled for destination");
+            (router, token_message::encode(recipient, amount))
+        }
+
+        /// Check an outbound transfer and quote its dispatch, before any
+        /// DUSK or tokens move.
+        fn quote_outbound(&self, destination: u32, recipient: H256, amount: u64) -> Outbound {
+            let (router, body) = self.outbound_message(destination, recipient, amount);
+            let credit_before = self.dispatch_credit();
+            let fee = self.quote_dispatch(destination, router, body.clone());
+            Outbound {
+                destination,
+                router,
+                recipient,
+                amount,
+                body,
+                fee,
+                credit_before,
+            }
+        }
+
+        /// Dispatch a transfer whose fee this route now holds: forward the
+        /// fee to the Mailbox, burn the amount from `holder`, dispatch, and
+        /// check that the dispatch spent exactly that fee.
+        ///
+        /// The tokens are burned only once the fee is in hand, and any later
+        /// failure rolls the whole call back.
+        fn dispatch_outbound(&mut self, outbound: Outbound, holder: Account) -> MessageId {
+            self.forward_dispatch_fee(outbound.fee);
+            self.burn(holder, outbound.amount);
+            let message_id: MessageId = abi::call(
+                self.mailbox,
+                "dispatch",
+                &(
+                    outbound.destination,
+                    outbound.router,
+                    outbound.body,
+                    Vec::<u8>::new(),
+                    self.hook,
+                ),
+            )
+            .expect("WarpDrc20: dispatch failed");
+            assert_eq!(
+                self.dispatch_credit(),
+                outbound.credit_before,
+                "WarpDrc20: dispatch must consume only caller-funded credit"
+            );
+
+            abi::emit(
+                events::SentTransferRemote::TOPIC,
+                events::SentTransferRemote {
+                    destination: outbound.destination,
+                    recipient: outbound.recipient,
+                    amount: outbound.amount,
+                },
+            );
+            message_id
+        }
+
+        /// Transfer DUSK this route holds for a dispatch to the Mailbox,
+        /// which credits this route. The Mailbox takes no empty transfer.
+        fn forward_dispatch_fee(&self, fee: u64) {
             if fee == 0 {
                 return;
             }
-            let _: () = abi::call(TRANSFER_CONTRACT, "deposit", &fee)
-                .expect("WarpDrc20: dispatch fee deposit failed");
-            self.forward_dispatch_fee(fee);
-        }
-
-        /// Transfer collected DUSK to Mailbox, which credits this route.
-        fn forward_dispatch_fee(&self, fee: u64) {
             let transfer = ContractToContract {
                 contract: self.mailbox,
                 value: fee,

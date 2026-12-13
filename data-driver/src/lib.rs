@@ -15,7 +15,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use dusk_bytes::Serializable;
+use dusk_core::abi::ContractId;
 use dusk_core::signatures::bls::PublicKey as AccountPublicKey;
+use dusk_core::transfer::ReceiveFromContract;
 use dusk_data_driver::{
     from_rkyv, json_to_rkyv, rkyv_to_json_u64, ConvertibleContract, Error, JsonValue,
 };
@@ -163,6 +165,38 @@ fn decode_pay_for_gas_input(rkyv: &[u8]) -> Result<JsonValue, Error> {
     }))
 }
 
+#[derive(Deserialize)]
+struct ContractTransferInputJson {
+    contract: H256,
+    #[serde(deserialize_with = "deserialize_u64")]
+    value: u64,
+    data: Vec<u8>,
+}
+
+/// A route's `transfer_remote_from_contract` takes what the transfer
+/// contract passes on from a `contract_to_contract` transfer: the contract
+/// that sent the DUSK, the DUSK it sent, and the payload of
+/// `hyperlane_dusk_types::contract_transfer`.
+fn encode_contract_transfer_input(json: &str) -> Result<Vec<u8>, Error> {
+    let input: ContractTransferInputJson = serde_json::from_str(json)?;
+    rkyv::to_bytes::<_, 1024>(&ReceiveFromContract {
+        contract: ContractId::from_bytes(input.contract),
+        value: input.value,
+        data: input.data,
+    })
+    .map(|bytes| bytes.to_vec())
+    .map_err(|error| Error::Rkyv(format!("cannot serialize contract transfer input: {error}")))
+}
+
+fn decode_contract_transfer_input(rkyv: &[u8]) -> Result<JsonValue, Error> {
+    let transfer: ReceiveFromContract = from_rkyv(rkyv)?;
+    Ok(serde_json::json!({
+        "contract": transfer.contract.to_bytes().to_vec(),
+        "value": alloc::string::ToString::to_string(&transfer.value),
+        "data": transfer.data,
+    }))
+}
+
 fn decode_account_input(rkyv: &[u8]) -> Result<JsonValue, Error> {
     let account: AccountPublicKey = from_rkyv(rkyv)?;
     Ok(serde_json::json!({ "account": account.to_bytes().to_vec() }))
@@ -223,11 +257,13 @@ impl ConvertibleContract for HyperlaneDataDriver {
                     .or_else(|_| json_to_rkyv::<(Vec<u8>, Vec<u8>)>(json))
             }
             "quote_transfer_remote" => encode_quote_transfer_input(json),
+            "transfer_remote_from_contract" => encode_contract_transfer_input(json),
             "quote_gas_payment" | "quote_pay_for_gas" => encode_quote_gas_input(json),
             "pay_for_gas" => encode_pay_for_gas_input(json),
             "domain_gas_config" => json_to_rkyv::<(u32,)>(json),
             // Warp route queries
-            "mailbox"
+            "route_type"
+            | "mailbox"
             | "hook"
             | "interchain_security_module"
             | "total_supply"
@@ -267,6 +303,7 @@ impl ConvertibleContract for HyperlaneDataDriver {
             | "protocol_fee"
             | "max_protocol_fee"
             | "beneficiary"
+            | "route_type"
             | "mailbox"
             | "hook"
             | "interchain_security_module"
@@ -296,6 +333,7 @@ impl ConvertibleContract for HyperlaneDataDriver {
                     .or_else(|_| rkyv_to_json::<(Vec<u8>, Vec<u8>)>(rkyv))
             }
             "quote_transfer_remote" => rkyv_to_json::<(u32, H256, u64)>(rkyv),
+            "transfer_remote_from_contract" => decode_contract_transfer_input(rkyv),
             "quote_gas_payment" | "quote_pay_for_gas" => rkyv_to_json::<(u32, u64)>(rkyv),
             "pay_for_gas" => decode_pay_for_gas_input(rkyv),
             "domain_gas_config" | "enrolled_router" => rkyv_to_json::<(u32,)>(rkyv),
@@ -332,7 +370,7 @@ impl ConvertibleContract for HyperlaneDataDriver {
             | "memory_bytes"
             | "pending_total" => rkyv_to_json_u64(rkyv),
             // u8 outputs
-            "hook_type" | "decimals" => rkyv_to_json::<u8>(rkyv),
+            "hook_type" | "route_type" | "decimals" => rkyv_to_json::<u8>(rkyv),
             // bool outputs
             "delivered" | "is_registered" => rkyv_to_json::<bool>(rkyv),
             // H256 outputs
@@ -370,6 +408,8 @@ impl ConvertibleContract for HyperlaneDataDriver {
             | "quote_gas_payment"
             | "quote_pay_for_gas"
             | "quote_transfer_remote" => rkyv_to_json_u64(rkyv),
+            // No output
+            "transfer_remote_from_contract" => rkyv_to_json::<()>(rkyv),
             name => Err(Error::Unsupported(format!("fn_name {name}"))),
         }
     }
@@ -441,9 +481,11 @@ mod tests {
 
     use super::{ConvertibleContract, HyperlaneDataDriver};
     use dusk_bytes::Serializable;
+    use dusk_core::abi::ContractId;
     use dusk_core::signatures::bls::{
         PublicKey as AccountPublicKey, SecretKey as AccountSecretKey,
     };
+    use dusk_core::transfer::ReceiveFromContract;
     use dusk_data_driver::{json_to_rkyv, to_json};
     use hyperlane_dusk_types::events;
     use hyperlane_dusk_types::{EthAddress, GasPaymentRecord};
@@ -802,6 +844,60 @@ mod tests {
                 .unwrap(),
             bytes
         );
+    }
+
+    /// A contract-initiated transfer's input, as the transfer contract hands
+    /// it to a route, and its empty output.
+    #[test]
+    fn contract_transfer_input_round_trips_through_the_driver() {
+        let data = hyperlane_dusk_types::encode_contract_transfer(11_155_111, [0xAB; 32], 7);
+        let transfer = ReceiveFromContract {
+            contract: ContractId::from_bytes([0x28; 32]),
+            value: u64::MAX,
+            data: data.to_vec(),
+        };
+        let expected = serde_json::json!({
+            "contract": vec![0x28u8; 32],
+            "value": u64::MAX.to_string(),
+            "data": data.to_vec(),
+        });
+        let bytes = rkyv::to_bytes::<_, 1024>(&transfer).unwrap().to_vec();
+        let decoded = HyperlaneDataDriver
+            .decode_input_fn("transfer_remote_from_contract", &bytes)
+            .expect("contract transfer input should decode");
+        assert_eq!(decoded, expected);
+        let encoded = HyperlaneDataDriver
+            .encode_input_fn("transfer_remote_from_contract", &decoded.to_string())
+            .expect("contract transfer input should encode");
+        assert_eq!(encoded, bytes);
+        assert_eq!(
+            dusk_data_driver::from_rkyv::<ReceiveFromContract>(&encoded).unwrap(),
+            transfer
+        );
+
+        let unit = rkyv::to_bytes::<_, 16>(&()).unwrap();
+        assert_eq!(
+            HyperlaneDataDriver
+                .decode_output_fn("transfer_remote_from_contract", &unit)
+                .expect("the empty output should decode"),
+            serde_json::Value::Null
+        );
+        assert!(HyperlaneDataDriver
+            .decode_input_fn("transfer_remote_from_contract", &[0xff])
+            .is_err());
+
+        let unit = HyperlaneDataDriver.encode_input_fn("route_type", "null").unwrap();
+        assert_eq!(
+            HyperlaneDataDriver.decode_input_fn("route_type", &unit).unwrap(),
+            serde_json::Value::Null
+        );
+        for kind in [1u8, 2, 3] {
+            let encoded = rkyv::to_bytes::<_, 16>(&kind).unwrap();
+            assert_eq!(
+                HyperlaneDataDriver.decode_output_fn("route_type", &encoded).unwrap(),
+                serde_json::json!(kind)
+            );
+        }
     }
 
     /// Routes no longer export `register_account` or `register_account_for`;

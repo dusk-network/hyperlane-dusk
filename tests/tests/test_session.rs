@@ -5,6 +5,8 @@
 // public accounts, so that integration tests can deploy and call Hyperlane
 // contracts through Moonlight transactions.
 
+use std::rc::Rc;
+
 use dusk_core::abi::{
     ContractError, ContractId, Metadata, StandardBufSerializer, CONTRACT_ID_BYTES,
 };
@@ -44,8 +46,9 @@ const CONFIG: ExecutionConfig = ExecutionConfig {
     withdrawal_nullifier_check: true,
 };
 
-/// VM Session with transfer + stake contracts deployed and funded accounts.
-pub struct TestSession(pub Session);
+/// VM Session with transfer + stake contracts deployed and funded accounts,
+/// and the VM that holds its commits.
+pub struct TestSession(pub Session, Rc<VM>);
 
 impl TestSession {
     /// Deploy bytecode with maximum gas limit.
@@ -65,6 +68,22 @@ impl TestSession {
         self.0
             .deploy::<A, (), D>(bytecode, deploy_data, u64::MAX)
             .map(|(contract_id, _)| contract_id)
+    }
+
+    /// Commits the session's state and returns a way to open sessions on it.
+    /// Each starts from the same contracts and accounts, whatever the others
+    /// did, so a transaction can be tried again from identical state.
+    #[allow(dead_code)]
+    pub fn fork(self) -> impl Fn() -> TestSession {
+        let height = self.block_height();
+        let TestSession(session, vm) = self;
+        let root = session.commit().expect("Committing should succeed");
+        move || {
+            let session = vm
+                .session(root, CHAIN_ID, height)
+                .expect("Opening a session on the committed state should succeed");
+            TestSession(session, Rc::clone(&vm))
+        }
     }
 
     /// Returns the current block-height.
@@ -452,6 +471,7 @@ impl TestSession {
         let mut session = TestSession(
             vm.session(base, CHAIN_ID, 1)
                 .expect("Instantiating new session should succeed"),
+            Rc::new(vm),
         );
 
         for (pk, value) in public_pks {

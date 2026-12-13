@@ -307,8 +307,8 @@ if args[0] == "deploy-token-route":
             out({"success": False, "error": "stub dusk-tx: stopped after the token, as the fixture asked"}, 1)
     if not exists["route"]:
         send("route")
-        for method, value in (("state_version", 7), ("owner", chain["deployer_h256"]), ("mailbox", opt("--mailbox")),
-                              ("wrapped_token", token), ("hook", "00" * 32),
+        for method, value in (("state_version", 8), ("route_type", 3), ("owner", chain["deployer_h256"]),
+                              ("mailbox", opt("--mailbox")), ("wrapped_token", token), ("hook", "00" * 32),
                               ("interchain_security_module", "00" * 32), ("pending_total", 0)):
             queries[f"{route}/{method}"] = {"value": value}
     # FIXTURE_CHAIN's "tamper", {"token": {...}, "route": {...}}, leaves the
@@ -1335,7 +1335,8 @@ def dusk_queries():
         f"{VALIDATOR_ANNOUNCE}/state_version": {"value": 3},
         f"{VALIDATOR_ANNOUNCE}/mailbox": {"value": MAILBOX},
         f"{VALIDATOR_ANNOUNCE}/local_domain": {"value": DUSK_DOMAIN},
-        f"{ROUTE}/state_version": {"value": 5},
+        f"{ROUTE}/state_version": {"value": 6},
+        f"{ROUTE}/route_type": {"value": 1},
         f"{ROUTE}/mailbox": {"value": MAILBOX},
         f"{ROUTE}/hook": {"value": ZERO},
         f"{ROUTE}/interchain_security_module": {"value": ZERO},
@@ -3347,6 +3348,10 @@ class TestnetDuskReadBack(TestnetScript):
          f"The Dusk aggregation_hook {AGGREGATION_HOOK}'s hooks is"),
         ({f"{VALIDATOR_ANNOUNCE}/mailbox": {"value": OTHER_ID}},
          f"The Dusk validator_announce {VALIDATOR_ANNOUNCE}'s mailbox is {OTHER_ID}, not {MAILBOX}"),
+        ({f"{ROUTE}/route_type": {"value": 2}},
+         f"The Dusk warp_native {ROUTE}'s route_type is 2, not 1"),
+        ({f"{ROUTE}/route_type": {"error": "Query failed (500): missing route_type"}},
+         f"Can't read the route_type of the Dusk warp_native {ROUTE}"),
         ({f"{ROUTE}/mailbox": {"value": OTHER_ID}},
          f"The Dusk warp_native {ROUTE}'s mailbox is {OTHER_ID}, not {MAILBOX}"),
         ({f"{ROUTE}/hook": {"value": OTHER_ID}},
@@ -3456,6 +3461,10 @@ class TestnetRecordedDuskReadBack(DeployedTestnet):
              f"The Dusk merkle_tree_hook {MERKLE_TREE_HOOK}'s mailbox is {OTHER_ID}, not {AGGREGATION_HOOK}"),
             ({f"{VALIDATOR_ANNOUNCE}/local_domain": {"value": 7}},
              f"The Dusk validator_announce {VALIDATOR_ANNOUNCE}'s local_domain is 7, not {DUSK_DOMAIN}"),
+            ({f"{ROUTE}/route_type": {"value": 2}},
+             f"records a Dusk route (warp_native) {ROUTE} of route_type 2, not 1"),
+            ({f"{ROUTE}/route_type": {"error": "Query failed (500): missing route_type"}},
+             f"Can't read the route_type of the Dusk route (warp_native) {ROUTE}"),
             ({f"{ROUTE}/hook": {"value": OTHER_ID}},
              f"The Dusk warp_native {ROUTE}'s hook is {OTHER_ID}, not {ZERO}"),
             ({f"{TEST_RECIPIENT}/interchain_security_module": {"value": TEST_MOCK}},
@@ -3981,7 +3990,10 @@ class TestnetTokenRoutes(TokenRouteChecks, TestnetScript):
             ({"route": {f"enrolled_router/{DUSK_DOMAIN}": {"value": attacker}}}, f"'s enrolled_router is {attacker}"),
             ({"route": {f"enrolled_router/{EVM_DOMAIN}": {"value": attacker}}},
              f"is enrolled with the router {attacker} for sepolia (domain {EVM_DOMAIN}), not none"),
-            ({"route": {"state_version": {"value": 6}}}, "'s state_version is 6, not 7"),
+            ({"route": {"state_version": {"value": 7}}}, "'s state_version is 7, not 8"),
+            ({"route": {"route_type": {"value": 1}}}, "'s route_type is 1, not 3"),
+            ({"route": {"route_type": {"error": "Query failed (500): missing route_type"}}},
+             "Can't read the route_type of the Dusk EURd route"),
             ({"token": {"name": "Dusk Euro"}}, "'s name is Dusk Euro, not Dusk Euro (testnet)"),
             ({"token": {"symbol": "EUR"}}, "'s symbol is EUR, not EURd"),
             ({"token": {"decimals": 18}}, "'s decimals is 18, not 6"),
@@ -4097,8 +4109,12 @@ class TestnetTokenRoutes(TokenRouteChecks, TestnetScript):
              f"The Dusk USDd route {route}'s mailbox is {OTHER_ID}"),
             (lambda: self.queries.update({f"{route}/hook": {"value": OTHER_ID}}),
              f"The Dusk USDd route {route}'s hook is {OTHER_ID}"),
-            (lambda: self.queries.update({f"{route}/state_version": {"value": 6}}),
+            (lambda: self.queries.update({f"{route}/state_version": {"value": 7}}),
              "records a Dusk route (warp_drc20_collateral, the USDd route)"),
+            (lambda: self.queries.update({f"{route}/route_type": {"value": 1}}),
+             f"records a Dusk route (warp_drc20_collateral, the USDd route) {route} of route_type 1, not 3"),
+            (lambda: self.queries.update({f"{route}/route_type": {"error": "Query failed (500): missing route_type"}}),
+             f"Can't read the route_type of the Dusk route (warp_drc20_collateral, the USDd route) {route}"),
             (lambda: self.tokens[token].update(name="Dusk Dollar"),
              f"The Dusk USDd token {token}'s name is Dusk Dollar, not Dusk Dollar (testnet)"),
             (lambda: self.tokens[token]["accounts"][DEPLOYER_KEY_HEX].update(admin=False),
@@ -4310,13 +4326,29 @@ class StateVersions(unittest.TestCase):
         self.assertEqual(sorted(read_back), sorted(crates.values()))
         for crate, version in read_back.items():
             self.assertEqual(int(version), self.contract_version(crate), crate)
-        # transfer-remote --native tells a native route by its version, which
-        # no DRC20 route of this checkout reports.
-        dusk_tx = (ROOT / "dusk-tx" / "src" / "main.rs").read_text()
-        [native] = re.findall(r"const WARP_NATIVE_STATE_VERSION: u32 = (\d+);", dusk_tx)
-        self.assertEqual(int(native), self.contract_version("warp-native"))
-        self.assertNotIn(int(native), [self.contract_version("warp-drc20"),
-                                       self.contract_version("warp-drc20-collateral")])
+        # transfer-remote and deploy/testnet.sh tell native and DRC20 routes
+        # apart by route_type, matching RouteType in hyperlane-dusk-types.
+        [route_types_raw] = re.findall(r'^ROUTE_TYPES="([^"]*)"', script, re.M)
+        route_types = {}
+        for entry in route_types_raw.split():
+            key, val = entry.split("=")
+            if val.startswith("$"):
+                [val] = re.findall(rf"^{val[1:]}=(\d+)$", script, re.M)
+            route_types[key] = int(val)
+        expected_types = {
+            "warp_native": ("warp-native", "Native", 1),
+            "warp_drc20": ("warp-drc20", "Synthetic", 2),
+            "warp_drc20_collateral": ("warp-drc20-collateral", "Collateral", 3),
+        }
+        self.assertEqual(sorted(route_types), sorted(expected_types))
+        for key, (crate, variant, discriminant) in expected_types.items():
+            self.assertEqual(route_types[key], discriminant, key)
+            source = (ROOT / "contracts" / crate / "src" / "lib.rs").read_text()
+            self.assertRegex(
+                source,
+                rf"pub fn route_type\(&self\) -> u8 \{{\s*RouteType::{variant} as u8\s*\}}",
+                crate,
+            )
 
 
 SOLIDITY_DIR = Path(os.environ.get("HYPERLANE_SOLIDITY_DIR", ROOT.parent / "hyperlane-monorepo" / "solidity"))

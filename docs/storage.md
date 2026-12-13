@@ -43,9 +43,9 @@ not fail before the memory is actually full.
 | IGP | 4 | Gas payment records, from dispatches and top-ups | 64 bytes |
 | ValidatorAnnounce | 3 | Validators, in order of first announcement | 20 bytes |
 | | | keccak256 of each announced location, at most 16 per validator | 32 bytes, plus about 58 for a validator's first |
-| WarpDrc20 | 8 | Balances, keyed by account ID | about 62 bytes |
+| WarpDrc20 | 9 | Balances, keyed by account ID | about 62 bytes |
 | | | Allowances, keyed by owner's and spender's account ID, at most 64 per owner | about 62 bytes, the owner's own map included |
-| Warp routes | 5, 8, 7 | Registered accounts, one per account that claimed escrow | about 352 bytes, see [security.md](security.md#registry-growth) |
+| Warp routes | 6, 9, 8 | Registered accounts, one per account that claimed escrow | about 352 bytes, see [security.md](security.md#registry-growth) |
 | | | Escrow, per recipient with something waiting | about 72 bytes |
 
 What the contracts no longer store:
@@ -480,8 +480,8 @@ They need these changes before they can run against these contracts.
 | MerkleTreeHook | 2 | 1 |
 | IGP | 4 | 2 |
 | ValidatorAnnounce | 3 | 1 (2 for this design, before stage 1) |
-| WarpDrc20 | 8 | 6 (7 for this design, before stage 1); 8 also refuses transfers to the zero account and adds `memory_bytes` and `allowance_count` |
-| WarpNative, WarpDrc20Collateral | 5, 7 | 4, 6 |
+| WarpDrc20 | 9 | 6 (7 for this design, before stage 1); 8 also refuses transfers to the zero account and adds `memory_bytes` and `allowance_count`; 9 adds `transfer_remote_from_contract` and `route_type`, which store nothing new |
+| WarpNative, WarpDrc20Collateral | 6, 8 | 4, 6 (5, 7 for this design); 6 and 8 add `transfer_remote_from_contract` and `route_type`, which store nothing new |
 
 The agents' chain identity check requires Mailbox 6, MerkleTreeHook 2 and
 ValidatorAnnounce 3: the first versions without the queries this design

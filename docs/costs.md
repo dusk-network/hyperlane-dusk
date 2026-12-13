@@ -72,6 +72,7 @@ when the code does. The platform limits the tests also check:
 |---|---|---|
 | Relayer gas limit (`DUSK_RELAYER_GAS_LIMIT`) | 5M, with 1.5x headroom | every relayed delivery to a route, at 1, 3 and 6 signatures |
 | Least relayer limit `deploy/testnet.sh` accepts | 1.5 x (1.95M + 0.22M per signature), 1.98M with token routes | the same deliveries, at their signature count |
+| Relayer gas limit, with no headroom | 5M | the least gas limit each delivery to a pool contract works with, at 1, 3 and 6 signatures |
 | A call's arguments, a query's reply, a serialized transaction | 64 KiB | every query reply; every transaction |
 | Call depth | 48 frames | every transaction |
 | Query gas | 3e9, the block gas limit | every query |
@@ -90,7 +91,7 @@ signatures.
 
 The transfer contract's own work in a Moonlight transaction, mostly the
 BLS signature check, is 1,795,675 gas plus 80 gas per transaction byte,
-within 2,500 gas over all 110 transactions measured: 1.82M for a 250-byte
+within 2,500 gas over all 116 transactions measured: 1.82M for a 250-byte
 call, 1.84M for a relayed delivery at one signature, 1.87M at six, and
 6.9M for a 63.5 KB transaction. Call gas is tx gas minus this.
 
@@ -104,14 +105,21 @@ protocol fee and the IGP's 25,000 LUX. With the pricing
 `deploy/testnet.env.example` configures, the IGP's part is 17.0625 DUSK
 ([Fee coverage](#fee-coverage)); the gas is the same. Dispatching from an
 account spends the fee from its prepaid credit. The largest body is the
-largest whose transaction fits 64 KiB.
+largest whose transaction fits 64 KiB. A contract can't claim a
+transaction's deposit: it sends the same DUSK to the route's
+`transfer_remote_from_contract` through the transfer contract
+([security.md](security.md#known-limitations)). Those rows are the red-team
+contract's transfer of its own DUSK or tokens, the transaction's only call.
 
 | Call | Tx gas | Call gas | Calls | Depth | Events | Event bytes | Tx bytes |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| WarpNative transfer_remote | 2,131,122 | 301,480 | 27 | 7 | 14 | 1,937 | 404 |
-| WarpNative transfer_remote, first message on the Mailbox | 2,135,494 | 305,874 | 27 | 7 | 14 | 1,937 | 404 |
-| WarpDrc20 transfer_remote | 2,168,469 | 338,768 | 27 | 7 | 15 | 2,351 | 404 |
-| WarpDrc20Collateral transfer_remote | 2,191,157 | 361,456 | 30 | 7 | 15 | 2,351 | 404 |
+| WarpNative transfer_remote | 2,130,261 | 300,619 | 27 | 7 | 14 | 1,937 | 404 |
+| WarpNative transfer_remote, first message on the Mailbox | 2,134,633 | 305,013 | 27 | 7 | 14 | 1,937 | 404 |
+| WarpDrc20 transfer_remote | 2,167,905 | 338,204 | 27 | 7 | 15 | 2,351 | 404 |
+| WarpDrc20Collateral transfer_remote | 2,191,562 | 361,861 | 30 | 7 | 15 | 2,351 | 404 |
+| WarpNative transfer_remote_from_contract | 2,167,131 | 334,563 | 28 | 9 | 14 | 1,774 | 464 |
+| WarpDrc20 transfer_remote_from_contract | 2,162,484 | 329,975 | 28 | 9 | 15 | 2,188 | 464 |
+| WarpDrc20Collateral transfer_remote_from_contract | 2,183,857 | 351,348 | 31 | 9 | 15 | 2,188 | 464 |
 | Mailbox dispatch_default, empty body | 2,015,598 | 193,783 | 16 | 6 | 10 | 1,399 | 305 |
 | Mailbox dispatch_default, 64-byte body | 2,069,922 | 243,000 | 16 | 6 | 10 | 1,463 | 369 |
 | Mailbox dispatch_default, 1 KiB body | 3,008,012 | 1,104,240 | 16 | 6 | 10 | 2,423 | 1,329 |
@@ -130,7 +138,7 @@ largest whose transaction fits 64 KiB.
 | WarpDrc20 transfer_from | 1,910,212 | 61,819 | 0 | 2 | 2 | 1,071 | 658 |
 | WarpNative claim_pending | 1,868,377 | 52,717 | 1 | 3 | 4 | 1,030 | 258 |
 | WarpNative claim_pending_for | 58,656,559 | 56,824,036 | 1 | 3 | 4 | 1,030 | 462 |
-| WarpNative claim_pending_contract, by the red-team contract | 1,843,065 | 21,171 | 3 | 5 | 3 | 813 | 332 |
+| WarpNative claim_pending_contract, by the red-team contract | 1,843,106 | 21,212 | 3 | 5 | 3 | 813 | 332 |
 | WarpDrc20 claim_pending | 1,874,433 | 58,773 | 0 | 2 | 4 | 1,185 | 258 |
 | WarpDrc20 claim_pending_for | 58,666,842 | 56,834,319 | 0 | 2 | 4 | 1,185 | 462 |
 | WarpDrc20 claim_pending_contract, by the red-team contract | 1,839,357 | 17,463 | 1 | 3 | 3 | 1,135 | 332 |
@@ -142,7 +150,9 @@ largest whose transaction fits 64 KiB.
 
 - A transfer makes 27 to 30 inter-contract calls, 7 frames deep: route,
   Mailbox, quotes from every hook, the fee forwarding through the transfer
-  contract, and the AggregationHook's payment to the ProtocolFee.
+  contract, and the AggregationHook's payment to the ProtocolFee. A
+  contract's transfer is 9 frames deep: the contract and the transfer
+  contract's callback come before the route.
 - The first message on a fresh Mailbox costs 4,372 gas more than the next:
   starting the first chunk of every log takes 2 pages in each of the
   Mailbox, the MerkleTreeHook and the IGP. Memory isn't priced by size.
@@ -179,7 +189,7 @@ The relayer's `process`, signed by the last validators of a sorted set of
 | WarpDrc20Collateral, payout to a registered account | 2,184,221 | 2,618,193 | 3,272,066 | 9 | 4 | 5 | 1,260 |
 | WarpDrc20Collateral, new escrow | 2,130,489 | 2,563,494 | 3,217,514 | 4 | 4 | 4 | 846 |
 | WarpDrc20Collateral, existing escrow | 2,129,158 | 2,563,996 | 3,217,119 | 4 | 4 | 4 | 846 |
-| A recipient contract, empty body | 2,105,243 | 2,541,527 | 3,192,419 | 3 | 3 | 3 | 774 |
+| A recipient contract, empty body | 2,105,249 | 2,541,533 | 3,192,425 | 3 | 3 | 3 | 774 |
 
 Each signature adds about 218,000 gas: 208,000 in the ISM's check, 4,900
 in passing it to the ISM, and 5,200 for the 65 bytes it adds to the
@@ -224,17 +234,58 @@ the signature check:
 
 | Call | Tx gas | Call gas | Calls | Depth | Events | Event bytes | Tx bytes |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Mailbox process, recipient contract, 1 KiB body, 6 of 6 signatures | 3,493,282 | 1,551,638 | 3 | 3 | 3 | 774 | 1,828 |
-| Mailbox process, recipient contract, 16 KiB body, 6 of 6 signatures | 7,994,274 | 4,823,830 | 3 | 3 | 3 | 774 | 17,188 |
-| Mailbox process, recipient contract, largest body (62,761 bytes), 6 of 6 signatures | 21,583,861 | 14,702,849 | 3 | 3 | 3 | 774 | 63,564 |
-| Mailbox process, recipient that is its own ISM | 1,845,867 | 22,370 | 3 | 3 | 3 | 774 | 348 |
+| Mailbox process, recipient contract, 1 KiB body, 6 of 6 signatures | 3,493,288 | 1,551,644 | 3 | 3 | 3 | 774 | 1,828 |
+| Mailbox process, recipient contract, 16 KiB body, 6 of 6 signatures | 7,994,280 | 4,823,836 | 3 | 3 | 3 | 774 | 17,188 |
+| Mailbox process, recipient contract, largest body (62,761 bytes), 6 of 6 signatures | 21,583,867 | 14,702,855 | 3 | 3 | 3 | 774 | 63,564 |
+| Mailbox process, recipient that is its own ISM | 1,845,873 | 22,376 | 3 | 3 | 3 | 774 | 348 |
 
 At the 5M limit a delivery can carry about 9,900 body bytes at one
 signature and 6,200 at six; with the 1.5x headroom, 4,200 and 480. The
 generated relayer config relays any message that paid for its delivery,
-and sends it with the larger of the 5M limit and the gas it paid for, so a
-larger message has to pay for more gas
+and sends it with the relayer's limit, `DUSK_RELAYER_GAS_LIMIT` (5M),
+whatever it paid for: a delivery that needs more gas fails, and pays the
+whole limit, until the relayer's limit is raised
 ([Fee coverage](#what-the-relayer-requires)).
+
+#### A recipient that bridges on
+
+A recipient contract can send on what it receives in the same delivery.
+The profile's pool, the red-team contract, does in `handle` what such a
+contract would: it reads its escrow on a route (`pending_balance`), claims
+it (`claim_pending_contract`; native DUSK arrives through its
+`receive_native_pending`), quotes the onward transfer
+(`quote_transfer_remote`), sends the fee, and on the native route the
+amount, to the route's `transfer_remote_from_contract` through the transfer
+contract, and reads the new message's ID from the Mailbox (`nonce` before,
+`dispatched_id` after). The transfer dispatches through the deployed hooks:
+the aggregation of the MerkleTreeHook and the ProtocolFee, and the IGP.
+
+| Route | Signatures | Tx gas | Call gas | Least gas limit | Calls | Depth | Events | Event bytes | Tx bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| WarpNative | 1 | 2,503,576 | 669,754 | 2,655,495 | 45 | 10 | 18 | 2,047 | 480 |
+| WarpNative | 3 | 2,947,668 | 1,103,624 | 3,135,420 | 45 | 10 | 18 | 2,047 | 608 |
+| WarpNative | 6 | 3,591,233 | 1,731,509 | 3,823,644 | 45 | 10 | 18 | 2,047 | 804 |
+| WarpDrc20 | 1 | 2,524,733 | 690,911 | 2,686,578 | 43 | 10 | 19 | 2,783 | 480 |
+| WarpDrc20 | 3 | 2,944,793 | 1,100,749 | 3,131,381 | 43 | 10 | 19 | 2,783 | 608 |
+| WarpDrc20 | 6 | 3,604,443 | 1,744,719 | 3,842,913 | 43 | 10 | 19 | 2,783 | 804 |
+| WarpDrc20Collateral | 1 | 2,535,164 | 701,342 | 2,697,006 | 51 | 10 | 19 | 2,783 | 480 |
+| WarpDrc20Collateral | 3 | 2,994,453 | 1,150,409 | 3,198,443 | 51 | 10 | 19 | 2,783 | 608 |
+| WarpDrc20Collateral | 6 | 3,623,656 | 1,763,932 | 3,865,240 | 51 | 10 | 19 | 2,783 | 804 |
+
+- A call passes on at most 93% of the gas its caller has left, so a
+  transaction that nests calls needs a higher gas limit than the gas it
+  spends. These deliveries nest 10 frames and need 6.1% to 6.8% more. The
+  least gas limit is the lowest the same delivery, from the same state,
+  succeeds with: with one gas less it fails and pays the whole limit.
+- All nine work at the relayer's 5M limit. At 6 signatures they don't
+  leave the 1.5x headroom deliveries to a route have: 1.5 times their gas
+  is 5.39M to 5.44M. At 3 it is 4.42M to 4.49M.
+- The rows are each route's first three such deliveries. The same
+  delivery later, on other state, measured up to 1% more.
+- The relayer delivers a message to Dusk that paid for 2,200,000 gas
+  ([Fee coverage](#what-the-relayer-requires)). Each of these spends more,
+  2.50M to 3.62M, and the relayer pays the difference unless the message
+  paid for more.
 
 ### Validators
 
@@ -374,7 +425,7 @@ an ISM with 255 validators, the most it takes.
 | WarpNative owner | 828 | 33 |
 | WarpNative pending_balance | 287 | 8 |
 | WarpNative pending_total | 99 | 8 |
-| WarpNative quote_transfer_remote | 56,172 | 8 |
+| WarpNative quote_transfer_remote | 56,429 | 8 |
 | WarpNative state_version | 82 | 4 |
 | WarpDrc20 allowance | 24,668 | 8 |
 | WarpDrc20 balance_of | 17,115 | 8 |
@@ -388,7 +439,7 @@ an ISM with 255 validators, the most it takes.
 | WarpDrc20 owner | 828 | 33 |
 | WarpDrc20 pending_balance | 287 | 8 |
 | WarpDrc20 pending_total | 99 | 8 |
-| WarpDrc20 quote_transfer_remote | 56,088 | 8 |
+| WarpDrc20 quote_transfer_remote | 56,345 | 8 |
 | WarpDrc20 state_version | 82 | 4 |
 | WarpDrc20 symbol | 746 | 8 |
 | WarpDrc20 total_supply | 99 | 8 |
@@ -400,7 +451,7 @@ an ISM with 255 validators, the most it takes.
 | WarpDrc20Collateral owner | 828 | 33 |
 | WarpDrc20Collateral pending_balance | 287 | 8 |
 | WarpDrc20Collateral pending_total | 99 | 8 |
-| WarpDrc20Collateral quote_transfer_remote | 56,172 | 8 |
+| WarpDrc20Collateral quote_transfer_remote | 56,429 | 8 |
 | WarpDrc20Collateral state_version | 82 | 4 |
 | WarpDrc20Collateral wrapped_token | 204 | 32 |
 
@@ -429,14 +480,14 @@ which run the same code and leave the same memory behind.
 
 | Path | Contract | Bytes per entry | Gas per entry |
 |---|---|---:|---:|
-| Dispatch through the deployed hooks | Mailbox | 32 | 179,412 marginal |
+| Dispatch through the deployed hooks | Mailbox | 32 | 179,413 marginal |
 |  | MerkleTreeHook | 32 |  |
 |  | IGP | 64 |  |
 | | ProtocolFee, AggregationHook | 0 | |
-| Delivery to a recipient that is its own ISM | Mailbox | 26 | 1,844,727 per tx |
+| Delivery to a recipient that is its own ISM | Mailbox | 26 | 1,844,733 per tx |
 | New validator, 1-byte location | ValidatorAnnounce | 108 | 2,061,782 per tx |
 | New validator, 1 KiB location | ValidatorAnnounce | 110 | 2,258,814 per tx |
-| WarpDrc20 transfer to a new holder | WarpDrc20 | 62 | 56,203 marginal |
+| WarpDrc20 transfer to a new holder | WarpDrc20 | 62 | 56,205 marginal |
 | WarpDrc20 approval of a new spender, 64 per owner | WarpDrc20 | 62 | 1,877,829 per tx |
 | WarpNative escrow for a new recipient | WarpNative | 72 | 2,130,676 per tx |
 |  | Mailbox | 26 |  |
@@ -695,14 +746,14 @@ dispatch through the IGP to the EVM chain pays 17.0635 DUSK.
 
 | Path | Contract | Bytes per entry | Gas per entry | Fees per entry | DUSK per MiB |
 |---|---|---:|---|---|---:|
-| Delivery to a recipient that is its own ISM | Mailbox | 26 | 1,845,867, a transaction | none | 74.4 |
+| Delivery to a recipient that is its own ISM | Mailbox | 26 | 1,845,873, a transaction | none | 74.4 |
 | Dispatch with a free hook of the sender's | Mailbox | 32 | 154,582, batched | the protocol fee, 0.001 DUSK | 37.8 |
-| Dispatch through the IGP | IGP | 64 | 179,412, batched | 0.001025 DUSK; 17.0635 at the testnet pricing | 19.7; 279,571 at the testnet pricing |
+| Dispatch through the IGP | IGP | 64 | 179,413, batched | 0.001025 DUSK; 17.0635 at the testnet pricing | 19.7; 279,571 at the testnet pricing |
 | | MerkleTreeHook | 32 | | | not reachable, see below |
 | Credit for a new payer | Mailbox | 64, and 32 for its dispatch | 1,831,142, a transaction, and a dispatch of about 2.0M | the protocol fee; the 0.01 DUSK minimum comes back | 52.8 to 72.8 |
 | Top-up for any message ID | IGP | 64 | 1,832,296, a transaction | at least one gas's price, 37,500 LUX at the testnet pricing | 30.6 |
 | New validator, 1-byte location | ValidatorAnnounce | 108 | 2,061,782, a transaction | none | 20.0 |
-| Transfer to a new holder | WarpDrc20 | 62 | 56,203, batched | a token unit | 1.0 |
+| Transfer to a new holder | WarpDrc20 | 62 | 56,205, batched | a token unit | 1.0 |
 | Approval of a new spender | WarpDrc20 | 62 | 1,877,829, a transaction, and a funding transfer per 64 | none | 32.2 |
 | Escrow for a new recipient | a route | 72 | 2,130,676, the relayer's `process` | an EVM transfer and its IGP fee | 31.0 |
 | Registration of a new account | a route | 352 | 2,130,676 for the escrow's delivery, 1,875,811 for the claim, and a funding transfer, about 1.83M | an EVM transfer and its IGP fee | 11.9 to 17.4 |
@@ -797,8 +848,8 @@ limits.
 | Relayed delivery, 1 signature | 2,143,593 | 544 | 1,399 | 1,882 | 1,000 | 1,000 |
 | Relayed delivery, 6 signatures | 3,231,328 | 868 | 928 | 1,190 | 1,000 | 928 |
 | Relayed delivery to a collateral route, 6 signatures | 3,272,066 | 868 | 916 | 1,190 | 1,000 | 916 |
-| WarpNative transfer_remote | 2,131,122 | 404 | 1,407 | 2,514 | 1,000 | 1,000 |
-| WarpDrc20Collateral transfer_remote | 2,191,157 | 404 | 1,369 | 2,514 | 1,000 | 1,000 |
+| WarpNative transfer_remote | 2,130,261 | 404 | 1,408 | 2,514 | 1,000 | 1,000 |
+| WarpDrc20Collateral transfer_remote | 2,191,562 | 404 | 1,368 | 2,514 | 1,000 | 1,000 |
 | Dispatch from an account | 2,015,598 | 305 | 1,488 | 3,297 | 1,000 | 1,000 |
 
 - Relayed deliveries are capped by the 1,000-transaction limit at one
@@ -1327,5 +1378,5 @@ What remains, in order of what it would save:
    at idle and 50 to 100 KiB per message at info level. In the tooling,
    `dusk-tx transfer-remote --native` asked the route for `wrapped_token`
    and `name`, which a native route lacks: two failed queries (500) a
-   transfer. Done since: it now reads the route's `state_version`
+   transfer. Done since: it now reads the route's `route_type`
    instead.

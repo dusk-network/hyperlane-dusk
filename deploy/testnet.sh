@@ -72,8 +72,14 @@ CORE_STATE_VERSIONS="mailbox=6 merkle_tree_hook=2 igp=4 validator_announce=3"
 # recipient that claims its own escrow, and register any key that asks
 # (MEDIUM-10). WarpDrc20 8 limits allowances and keeps its last GiB of memory
 # for the bridge (docs/storage.md). Older collateral routes can be re-entered
-# from their token (MEDIUM-13).
-ROUTE_STATE_VERSIONS="warp_native=5 warp_drc20=8 warp_drc20_collateral=7"
+# from their token (MEDIUM-13). Routes before these lack
+# transfer_remote_from_contract and route_type.
+ROUTE_STATE_VERSIONS="warp_native=6 warp_drc20=9 warp_drc20_collateral=8"
+# Route types the Dusk warp routes report (hyperlane_dusk_types::RouteType).
+WARP_NATIVE_ROUTE_TYPE=1
+WARP_DRC20_ROUTE_TYPE=2
+WARP_COLLATERAL_ROUTE_TYPE=3
+ROUTE_TYPES="warp_native=$WARP_NATIVE_ROUTE_TYPE warp_drc20=$WARP_DRC20_ROUTE_TYPE warp_drc20_collateral=$WARP_COLLATERAL_ROUTE_TYPE"
 # Module types the Dusk ISMs report (Hyperlane's IsmType).
 MESSAGE_ID_MULTISIG_ISM=5
 TEST_MOCK_ISM=6
@@ -1575,6 +1581,7 @@ check_dusk_contracts() {
     dusk_expect igp "${c[igp]}" mailbox bytes32 "${c[mailbox]}" "the Mailbox" "$hint"
     dusk_expect validator_announce "${c[validator_announce]}" mailbox bytes32 "${c[mailbox]}" "the Mailbox" "$hint"
     dusk_expect validator_announce "${c[validator_announce]}" local_domain u32 "$DUSK_DOMAIN" "DUSK_DOMAIN" "$hint"
+    dusk_expect warp_native "${c[warp_native]}" route_type u8 "$WARP_NATIVE_ROUTE_TYPE" "WarpNative's" "$hint"
     dusk_expect warp_native "${c[warp_native]}" mailbox bytes32 "${c[mailbox]}" "the Mailbox" "$hint"
     dusk_expect test_mock "${c[test_mock]}" module_type u8 "$TEST_MOCK_ISM" "TestMock's" "$hint"
     dusk_expect test_recipient "${c[test_recipient]}" interchain_security_module bytes32 "$ZERO_ID" \
@@ -1913,6 +1920,7 @@ check_dusk_token_route() {
     label="$(route_name "$route")"
     if [ "$mode" = fresh ]; then
         hint="They don't hold what deploy-token-route sent, though this deployment's own transactions created them, or the node doesn't answer as they do. The route isn't recorded as deployed. Don't use them: take .token_routes.$symbol out of $STATE and run deploy again, which plans the route at other deploy nonces."
+        DUSK_READ_HINT="The route isn't recorded as deployed: run deploy again to read it back again"
     else
         hint="$STATE records a token route that isn't as deploy left it: it is another deployment's, or its owner changed it, which deploy/testnet.sh never does. Nothing was sent. Find out which."
     fi
@@ -1922,6 +1930,7 @@ check_dusk_token_route() {
         "$(sed -n 's/.*warp_drc20_collateral=\([0-9]*\).*/\1/p' <<<"$ROUTE_STATE_VERSIONS")" "this checkout's" "$hint"
     value="$(dusk_owner_of "$label" "$dusk_route")" || exit 1
     [ "$value" = "$owner" ] || fail "The Dusk $label $dusk_route's owner is $value, not the deployer's account $owner. $hint"
+    dusk_expect "$label" "$dusk_route" route_type u8 "$WARP_COLLATERAL_ROUTE_TYPE" "WarpDrc20Collateral's" "$hint"
     dusk_expect "$label" "$dusk_route" mailbox bytes32 "$(state_get '.dusk.mailbox')" "the Mailbox" "$hint"
     dusk_expect "$label" "$dusk_route" wrapped_token bytes32 "$token" "the $symbol token recorded in $STATE" "$hint"
     dusk_expect "$label" "$dusk_route" hook bytes32 "$ZERO_ID" "none: the Mailbox's default hook, the IGP" "$hint"
@@ -1958,6 +1967,7 @@ check_dusk_token_route() {
         [ "$value" = "$expected" ] \
             || fail "The Dusk $symbol token $token's $what is $value, not $expected. $hint"
     done
+    DUSK_READ_HINT=""
 }
 
 # ── Preflight ────────────────────────────────────────────────────────────────
@@ -2938,7 +2948,7 @@ token_route_state_versions() {
     done
 }
 check_state_versions() {
-    local entry name expected contract version kind older route
+    local entry name expected contract version kind older route route_key expected_rtype rtype
     for entry in $CORE_STATE_VERSIONS $ROUTE_STATE_VERSIONS $(token_route_state_versions); do
         name="${entry%%=*}" expected="${entry#*=}"
         if [[ "$name" == token:* ]]; then
@@ -2951,7 +2961,7 @@ check_state_versions() {
         [ -n "$contract" ] || continue
         if [[ " $ROUTE_STATE_VERSIONS " == *" $entry "* ]]; then
             kind="route"
-            older="Older routes have bugs this checkout fixes (docs/security.md, CRITICAL-1 and MEDIUM-13), register any key that asks (MEDIUM-10), and WarpDrc20s before 8 have no allowance cap or holder reserve (docs/storage.md)."
+            older="Older routes have bugs this checkout fixes (docs/security.md, CRITICAL-1 and MEDIUM-13), register any key that asks (MEDIUM-10), WarpDrc20s before 8 have no allowance cap or holder reserve (docs/storage.md), and routes before this checkout's lack transfer_remote_from_contract and route_type."
         elif [ "$name" = igp ]; then
             kind="contract"
             older="An IGP before it takes no top-ups (pay_for_gas), so a message that paid it too little is never relayed (docs/operations.md)."
@@ -2967,6 +2977,16 @@ check_state_versions() {
             || fail "$STATE records a Dusk $kind ($name) at state version $version; this checkout's is $expected. $older Move $OUT_DIR aside and redeploy."
         [ "$version" -eq "$expected" ] \
             || fail "$STATE records a Dusk $kind ($name) at state version $version, newer than this checkout's $expected. Update the checkout."
+        if [ "$kind" = route ]; then
+            route_key="${entry%%=*}"
+            expected_rtype="$(sed -n "s/.*${route_key}=\\([0-9]*\\).*/\\1/p" <<<"$ROUTE_TYPES")"
+            rtype="$(dusk_query --contract "$contract" --method route_type --return-type u8 2>/dev/null \
+                | jq -r '.value // empty')" || true
+            [[ "$rtype" =~ ^[0-9]+$ ]] \
+                || fail "Can't read the route_type of the Dusk route ($name) $contract recorded in $STATE. $older Move $OUT_DIR aside and redeploy."
+            [ "$rtype" = "$expected_rtype" ] \
+                || fail "$STATE records a Dusk route ($name) $contract of route_type $rtype, not $expected_rtype. Move $OUT_DIR aside and redeploy."
+        fi
     done
 }
 

@@ -636,9 +636,15 @@ validate_saved_deployment() {
     [ "$live_route_value" = "$saved_account_h256" ] \
         || fail "Running Dusk Mailbox owner differs from the saved deployment owner; redeploy"
     validate_dusk_state_version "$dusk_merkle" "Dusk MerkleTreeHook" 2
-    validate_dusk_state_version "$dusk_warp" "Dusk synthetic warp route" 8
-    validate_dusk_state_version "$dusk_warp_native" "Dusk native warp route" 5
-    validate_dusk_state_version "$dusk_warp_collateral" "Dusk collateral warp route" 7
+    validate_dusk_state_version "$dusk_warp" "Dusk synthetic warp route" 9
+    validate_dusk_state_version "$dusk_warp_native" "Dusk native warp route" 6
+    validate_dusk_state_version "$dusk_warp_collateral" "Dusk collateral warp route" 8
+    [ "$(query_dusk_u8 "$dusk_warp" route_type "Dusk synthetic warp route type")" = "2" ] \
+        || fail "Running Dusk synthetic warp route has the wrong route type; redeploy"
+    [ "$(query_dusk_u8 "$dusk_warp_native" route_type "Dusk native warp route type")" = "1" ] \
+        || fail "Running Dusk native warp route has the wrong route type; redeploy"
+    [ "$(query_dusk_u8 "$dusk_warp_collateral" route_type "Dusk collateral warp route type")" = "3" ] \
+        || fail "Running Dusk collateral warp route has the wrong route type; redeploy"
     validate_dusk_state_version "$dusk_validator_announce" "Dusk ValidatorAnnounce" 3
     validate_dusk_state_version "$dusk_igp" "Dusk IGP" 4
     validate_dusk_state_version "$dusk_protocol_fee" "Dusk ProtocolFee"

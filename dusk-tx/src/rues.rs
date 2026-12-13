@@ -200,6 +200,24 @@ impl RuesClient {
         rkyv_deserialize(&response)
     }
 
+    /// Query a contract view that returns a single `u8`, requiring an exact
+    /// 1-byte reply rather than accepting arbitrary leading bytes before the
+    /// rkyv root.
+    pub async fn contract_query_u8<I>(
+        &self,
+        contract_id: &[u8; 32],
+        method: &str,
+        args: &I,
+    ) -> Result<u8, String>
+    where
+        I: Serialize<AllocSerializer<256>>,
+    {
+        let body = rkyv_serialize(args);
+        let hex_id = hex::encode(contract_id);
+        let response = self.raw_contract_query(&hex_id, method, &body).await?;
+        decode_exact_u8(&response)
+    }
+
     /// The view `method` of a contract that may not have it: its value, or
     /// `None` when the contract doesn't export it.
     ///
@@ -825,6 +843,14 @@ where
         .serialize_value(value)
         .expect("rkyv serialization should not fail");
     serializer.into_serializer().into_inner().to_vec()
+}
+
+pub fn decode_exact_u8(bytes: &[u8]) -> Result<u8, String> {
+    if bytes.len() == 1 {
+        Ok(bytes[0])
+    } else {
+        Err(format!("expected 1-byte u8 reply, got {} bytes", bytes.len()))
+    }
 }
 
 pub fn rkyv_deserialize<T>(bytes: &[u8]) -> Result<T, String>
