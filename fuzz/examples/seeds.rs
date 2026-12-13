@@ -14,7 +14,8 @@ use hyperlane_dusk_types::events::{
 use hyperlane_dusk_types::merkle::IncrementalMerkle;
 use hyperlane_dusk_types::message::HyperlaneMessage;
 use hyperlane_dusk_types::{
-    token_message, Checkpoint, DomainGasConfig, EthAddress, GasPaymentRecord, VERSION,
+    encode_contract_transfer, token_message, Checkpoint, DomainGasConfig, EthAddress,
+    GasPaymentRecord, VERSION,
 };
 use rkyv::ser::serializers::AllocSerializer;
 use rkyv::Serialize;
@@ -60,6 +61,11 @@ fn main() {
         "token_message",
         "metadata",
         &token_message::encode_with_metadata([0x44; 32], 5, b"metadata"),
+    );
+    write(
+        "token_message",
+        "contract-transfer",
+        &encode_contract_transfer(11_155_111, [0x44; 32], 5),
     );
     write("keccak", "rate", &[0x5A; 136]);
     write("keccak", "two-rates", &[0xA5; 273]);

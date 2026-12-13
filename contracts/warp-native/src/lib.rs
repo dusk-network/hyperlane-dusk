@@ -45,16 +45,33 @@ mod warp_native {
     use dusk_bytes::Serializable;
     use dusk_core::abi::{self, ContractId, CONTRACT_ID_BYTES};
     use dusk_core::signatures::bls::PublicKey as AccountPublicKey;
-    use dusk_core::transfer::{ContractToAccount, ContractToContract, TRANSFER_CONTRACT};
+    use dusk_core::transfer::{
+        ContractToAccount, ContractToContract, ReceiveFromContract, TRANSFER_CONTRACT,
+    };
 
     use hyperlane_dusk_types::caller;
+    use hyperlane_dusk_types::contract_transfer;
     use hyperlane_dusk_types::events;
     use hyperlane_dusk_types::message;
     use hyperlane_dusk_types::token_message;
-    use hyperlane_dusk_types::{MessageId, H256};
+    use hyperlane_dusk_types::{MessageId, RouteType, H256};
 
     /// Zero contract ID used as "no contract set".
     const ZERO_CONTRACT: ContractId = ContractId::from_bytes([0u8; CONTRACT_ID_BYTES]);
+
+    /// An outbound transfer, validated and quoted (see
+    /// [`WarpNative::quote_outbound`]).
+    struct Outbound {
+        destination: u32,
+        router: H256,
+        recipient: H256,
+        amount: u64,
+        body: Vec<u8>,
+        /// What the Mailbox charges for the dispatch.
+        fee: u64,
+        /// The route's Mailbox credit when the transfer was quoted.
+        credit_before: u64,
+    }
 
     // =====================================================================
     // State
@@ -251,14 +268,21 @@ mod warp_native {
             self.pending_total
         }
 
-        /// Deployment compatibility version. Version 5 drops
+        /// Deployment compatibility version. Version 6 adds
+        /// `transfer_remote_from_contract` and `route_type`. Version 5 drops
         /// `register_account`: only a claim of escrow registers an account.
         /// Version 4: `claim_pending_for` pays the decoded key, and
         /// `claim_pending` registers the sender. Version 3 added
         /// `claim_pending_for`.
         #[allow(clippy::unused_self)] // Contract queries are instance methods in the Dusk ABI.
         pub fn state_version(&self) -> u32 {
-            5
+            6
+        }
+
+        /// Warp route type ([`RouteType::Native`]).
+        #[allow(clippy::unused_self)] // Contract queries are instance methods in the Dusk ABI.
+        pub fn route_type(&self) -> u8 {
+            RouteType::Native as u8
         }
 
         // =================================================================
@@ -268,82 +292,63 @@ mod warp_native {
         /// Send native DUSK to a remote chain.
         ///
         /// The caller must include a Moonlight TX deposit equal to the bridged
-        /// `amount` plus the quoted dispatch fee.
+        /// `amount` plus the quoted dispatch fee. Only a transaction's own
+        /// call can claim a deposit: a contract uses
+        /// [`Self::transfer_remote_from_contract`].
         pub fn transfer_remote(
             &mut self,
             destination: u32,
             recipient: H256,
             amount: u64,
         ) -> MessageId {
-            assert!(amount > 0, "WarpNative: amount must be > 0");
-            assert!(
-                recipient != [0u8; 32],
-                "WarpNative: recipient cannot be zero"
-            );
-
-            // Look up enrolled router
-            let router = *self
-                .enrolled_routers
-                .get(&destination)
-                .expect("WarpNative: no router enrolled for destination");
-
-            // Encode token message body
-            let body = token_message::encode(recipient, amount);
-            let credit_before = self.dispatch_credit();
-            let dispatch_fee = self.quote_dispatch(destination, router, body.clone());
+            let outbound = self.quote_outbound(destination, recipient, amount);
             let deposit = amount
-                .checked_add(dispatch_fee)
+                .checked_add(outbound.fee)
                 .expect("WarpNative: transfer deposit overflow");
 
-            // Claim the exact bridge amount plus this dispatch's fee, then
-            // forward only the fee to Mailbox.
+            // Claim the exact bridge amount plus this dispatch's fee. Only
+            // the fee is forwarded to the Mailbox.
             let _: () = abi::call(TRANSFER_CONTRACT, "deposit", &deposit)
                 .expect("WarpNative: deposit failed — incorrect amount or dispatch fee");
-            self.forward_dispatch_fee(dispatch_fee);
+            self.dispatch_outbound(outbound)
+        }
 
-            // Dispatch via Mailbox
-            let message_id: MessageId = abi::call(
-                self.mailbox,
-                "dispatch",
-                &(destination, router, body, Vec::<u8>::new(), self.hook),
-            )
-            .expect("WarpNative: dispatch failed");
-            assert_eq!(
-                self.dispatch_credit(),
-                credit_before,
-                "WarpNative: dispatch must consume only caller-funded credit"
+        /// Send a contract's native DUSK to a remote chain.
+        ///
+        /// A contract calls the transfer contract's `contract_to_contract`
+        /// with this route as `contract`, this function as `fn_name`, the
+        /// payload of [`contract_transfer`] (destination, recipient and
+        /// amount) as `data`, and a `value` of exactly the amount plus the
+        /// fee [`Self::quote_transfer_remote`] returns. The route keeps the
+        /// amount and forwards the fee to the Mailbox. The transfer contract
+        /// returns nothing, so the caller reads the Mailbox `nonce` before the
+        /// call, checks that it increased by 1 afterwards, and reads
+        /// `dispatched_id` at that pre-call nonce.
+        ///
+        /// Only that callback is accepted, with the calling contract as the
+        /// source it declares; a transaction's own call reverts.
+        pub fn transfer_remote_from_contract(&mut self, transfer: ReceiveFromContract) {
+            let request =
+                contract_transfer::authenticated_contract_transfer(&transfer, self.mailbox);
+            let outbound =
+                self.quote_outbound(request.destination, request.recipient, request.amount);
+            let expected = request
+                .amount
+                .checked_add(outbound.fee)
+                .expect("WarpNative: transfer value overflow");
+            assert!(
+                transfer.value == expected,
+                "WarpNative: value must equal the amount plus the dispatch fee"
             );
-
-            abi::emit(
-                events::SentTransferRemote::TOPIC,
-                events::SentTransferRemote {
-                    destination,
-                    recipient,
-                    amount,
-                },
-            );
-
-            message_id
+            self.dispatch_outbound(outbound);
         }
 
         /// Quote the native-DUSK fee that accompanies `transfer_remote`.
         ///
         /// The Moonlight transaction deposit is `amount + returned_fee`.
         pub fn quote_transfer_remote(&self, destination: u32, recipient: H256, amount: u64) -> u64 {
-            assert!(amount > 0, "WarpNative: amount must be > 0");
-            assert!(
-                recipient != [0u8; 32],
-                "WarpNative: recipient cannot be zero"
-            );
-            let router = self
-                .enrolled_routers
-                .get(&destination)
-                .expect("WarpNative: no router enrolled for destination");
-            self.quote_dispatch(
-                destination,
-                *router,
-                token_message::encode(recipient, amount),
-            )
+            let (router, body) = self.outbound_message(destination, recipient, amount);
+            self.quote_dispatch(destination, router, body)
         }
 
         // =================================================================
@@ -554,7 +559,78 @@ mod warp_native {
             .expect("WarpNative: dispatch quote failed")
         }
 
-        /// Forward the dispatch portion of an already-claimed native deposit.
+        /// Check an outbound transfer and return the router it goes to and
+        /// its message body.
+        fn outbound_message(
+            &self,
+            destination: u32,
+            recipient: H256,
+            amount: u64,
+        ) -> (H256, Vec<u8>) {
+            assert!(amount > 0, "WarpNative: amount must be > 0");
+            assert!(
+                recipient != [0u8; 32],
+                "WarpNative: recipient cannot be zero"
+            );
+            let router = *self
+                .enrolled_routers
+                .get(&destination)
+                .expect("WarpNative: no router enrolled for destination");
+            (router, token_message::encode(recipient, amount))
+        }
+
+        /// Check an outbound transfer and quote its dispatch, before any
+        /// DUSK moves.
+        fn quote_outbound(&self, destination: u32, recipient: H256, amount: u64) -> Outbound {
+            let (router, body) = self.outbound_message(destination, recipient, amount);
+            let credit_before = self.dispatch_credit();
+            let fee = self.quote_dispatch(destination, router, body.clone());
+            Outbound {
+                destination,
+                router,
+                recipient,
+                amount,
+                body,
+                fee,
+                credit_before,
+            }
+        }
+
+        /// Dispatch a transfer whose amount and fee this route now holds:
+        /// forward the fee to the Mailbox, dispatch, and check that the
+        /// dispatch spent exactly that fee.
+        fn dispatch_outbound(&self, outbound: Outbound) -> MessageId {
+            self.forward_dispatch_fee(outbound.fee);
+            let message_id: MessageId = abi::call(
+                self.mailbox,
+                "dispatch",
+                &(
+                    outbound.destination,
+                    outbound.router,
+                    outbound.body,
+                    Vec::<u8>::new(),
+                    self.hook,
+                ),
+            )
+            .expect("WarpNative: dispatch failed");
+            assert_eq!(
+                self.dispatch_credit(),
+                outbound.credit_before,
+                "WarpNative: dispatch must consume only caller-funded credit"
+            );
+
+            abi::emit(
+                events::SentTransferRemote::TOPIC,
+                events::SentTransferRemote {
+                    destination: outbound.destination,
+                    recipient: outbound.recipient,
+                    amount: outbound.amount,
+                },
+            );
+            message_id
+        }
+
+        /// Forward the dispatch portion of the DUSK a transfer brought.
         fn forward_dispatch_fee(&self, fee: u64) {
             if fee == 0 {
                 return;

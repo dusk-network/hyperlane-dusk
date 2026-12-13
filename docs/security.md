@@ -201,7 +201,7 @@ before the public testnet, found:
 | ID | Issue | Status |
 |---|---|---|
 | MEDIUM-12 | The LOW-10 check failed open. `deploy/testnet.sh` treated a `module_type` query that failed or returned nothing, and every module type but 5, TestMock's 6 (an ISM that accepts every message) included, as an ISM with no signatures to check, and fell back to `EVM_ORIGIN_THRESHOLD`. With the threshold raised to 20 on chain and that one query failing, `preflight` and `agent-configs` passed a 5M relayer gas limit; a 20-signature `process` needs 9.5M with the margin, so every delivery would have failed and paid the whole limit. The deployed validator set wasn't compared at all. | Fixed. Every query must succeed. The ISM the route uses, its own or else the Mailbox's default, must be a MessageIdMultisig ISM whose validators and threshold are exactly `EVM_ORIGIN_VALIDATORS` and `EVM_ORIGIN_THRESHOLD`, or `preflight`, `deploy` and `agent-configs` stop. A TestMock ISM passes only in a local rehearsal (`LOCAL_REHEARSAL_ALLOW_TEST_MOCK=1` with local endpoints). `scripts/test-deploy-scripts.py` runs both commands against a stubbed `dusk-tx`. |
-| MEDIUM-13 | WarpDrc20Collateral's `transfer_remote` read its custody before and after the token's `transfer_from`, with no reentrancy guard. A token that takes a fee on transfers and calls the sender back could re-enter `transfer_remote` from that callback; with no dispatch fee, a contract can call it. Nested transfers small enough to pay no fee land between the outer transfer's two reads and make up its fee, so both checks pass: 100 locked tokens backed 110 remote mints. | Fixed. `transfer_remote`, `handle`, the three claims and `withdraw_dispatch_credit` take a guard stored in the route before their first call to another contract, and a nested call into any of them reverts. The balance checks stay. Collateral routes are at `state_version` 6, and both deploy scripts refuse older ones. The VM tests run the attack with a test token, `callback-fee-token`, against the route and against a build of it without the guard (`make warp-drc20-collateral-unguarded`), and re-enter every guarded entry point from the token's callback. |
+| MEDIUM-13 | WarpDrc20Collateral's `transfer_remote` read its custody before and after the token's `transfer_from`, with no reentrancy guard. A token that takes a fee on transfers and calls the sender back could re-enter `transfer_remote` from that callback; with no dispatch fee, a contract can call it. Nested transfers small enough to pay no fee land between the outer transfer's two reads and make up its fee, so both checks pass: 100 locked tokens backed 110 remote mints. | Fixed. `transfer_remote`, `handle`, the three claims and `withdraw_dispatch_credit` take a guard stored in the route before their first call to another contract, and a nested call into any of them reverts. The balance checks stay. Collateral routes are at `state_version` 6, and both deploy scripts refuse older ones. The VM tests run the attack with a test token, `callback-fee-token`, against the route and against a build of it without the guard (`make warp-drc20-collateral-unguarded`), and re-enter every guarded entry point from the token's callback. `transfer_remote_from_contract`, which `state_version` 8 adds, takes the guard too, and the tests run the attack through it against both builds. |
 | LOW-12 | The TypeScript SDK's `RuesClient` accepted an RPC URL with a username and password. `fetch` then failed every request with an error that quoted the whole URL, credentials included. Other transport errors, and the URL parser's error for a URL that doesn't parse, passed through with the URL in them too. | Fixed. The client refuses a URL with a username or password, and its errors name no part of the URL; a network failure keeps only an error code such as `ECONNREFUSED` (`ts-sdk/tests/rues-credentials.test.mjs`). |
 | LOW-13 | `demo/gen-agent-configs.sh` decrypted the consensus keys a second time, in Python, with the password pasted into the Python source as `${CONSENSUS_PASSWORD@Q}`, which is Bash quoting. An apostrophe, a trailing backslash or a tab broke the script, and Python's syntax error printed the password; other backslashes were read as Python escapes, so it derived another key. | Fixed. The script writes the key file with `dusk-tx export-signer-key`, as `deploy/local-agents.sh` does, passing the password in the environment. `scripts/test-deploy-scripts.py` runs it with passwords holding quotes, backslashes, `$`, backticks, a tab and non-ASCII, through a stub and through the real `dusk-tx`. |
 | LOW-14 | `dusk-tx` reported a write as done once `tx(hash)` showed it with no error, which only proves the transaction was included. Until its block is final, a revert can drop it or run it again with another result, and nothing in the output said which it was. | Fixed. Every write's output also has `block_height`, `gas_spent` and `finalized`, whether its block was final when checked right after inclusion (with `block_hash` once it is); the existing fields are unchanged, so the agents' parsing is too. `--wait-finality` waits until the block is final, and only then reports an execution error; it is opt-in, and the agents don't use it. |
@@ -538,10 +538,56 @@ Accepted:
   inbound transfer that would pay one stays undelivered. A token whose
   balances change by themselves, such as a rebasing token, fails the same
   checks. Don't deploy a collateral route for either.
-- **Contracts can't bridge.** `transfer_remote` takes its DUSK and fees as the
-  transaction's deposit, which only the transaction's target contract can
-  claim. A smart wallet or router contract calling a warp route always
-  reverts.
+- **Contracts bridge through the transfer contract.** `transfer_remote`
+  takes its DUSK and fees as the transaction's deposit, which only the
+  transaction's target contract can claim. A contract that calls it reverts
+  whenever a deposit is due: always on the native route, and on the DRC20
+  routes unless the dispatch fee is zero. A smart wallet, pool or router
+  contract instead calls the transfer contract's `contract_to_contract` with
+  the route as `contract`, `transfer_remote_from_contract` as `fn_name`, and:
+  - as `value`, exactly the dispatch fee `quote_transfer_remote` returns,
+    plus the amount on the native route. One LUX less or more reverts, so
+    the route's custody and its own Mailbox credit never make up a
+    shortfall and nothing is stranded in the route.
+  - as `data`, exactly 48 bytes: the ASCII tag `HLWR`, the destination
+    domain (u32, big-endian), the recipient (32 bytes) and the amount (u64,
+    big-endian), which `types::contract_transfer` encodes. Any other
+    length or tag reverts.
+
+  The route accepts only the transfer contract's callback of such a
+  transfer, made by a contract: a transaction's own call, a query and a
+  contract's direct call revert, and so does a source that is the transfer
+  contract, the route or its Mailbox. It takes the tokens from the contract
+  the transfer contract names as the source: WarpNative keeps the amount
+  out of the DUSK sent, WarpDrc20 burns it from that contract's balance,
+  and WarpDrc20Collateral pulls it with `transfer_from` out of the
+  allowance that contract gave the route, under the route's reentrancy
+  guard and its exact-custody check. The dispatch spends exactly the fee
+  sent. The transfer contract returns nothing to its caller, so the
+  contract reads the Mailbox's `nonce` before the transfer, checks after
+  the call that `nonce` increased by exactly 1 (on a collateral route the
+  wrapped token runs before the route dispatches, so a token callback could
+  otherwise dispatch first), and then reads `dispatched_id` of that
+  pre-call nonce.
+  - **WarpDrc20 burns without an allowance.** The call is the contract's
+    own authorization, as its call to `transfer_remote` would be. A
+    contract that makes `contract_to_contract` transfers whose target,
+    function and data someone else chooses lets them bridge its synthetic
+    tokens to a recipient of their choice, for the dispatch fee in its own
+    DUSK. The tag and the exact length keep data meant for another
+    callback from being read as a transfer; they don't protect a contract
+    that forwards arbitrary calls.
+  - **With no dispatch fee**, the transfer contract still requires an
+    existing balance entry for the caller, even on a transfer of zero DUSK
+    (`Caller must have a balance` when the caller has no entry; an existing
+    entry holding zero succeeds). A contract with no balance entry calls
+    `transfer_remote` on a DRC20 route, as before. The native route always
+    takes a deposit.
+  - Routes have it from `state_version` 6 (WarpNative), 9 (WarpDrc20) and
+    8 (WarpDrc20Collateral). Contracts are immutable, so an earlier route
+    has to be redeployed, and `deploy/testnet.sh` and `demo/deploy.sh`
+    refuse one. [costs.md](costs.md#a-recipient-that-bridges-on) has what
+    a transfer and a delivery that bridges on cost.
 - The Mailbox keeps 32 bytes per dispatched message, plus 16 bytes per block
   that has any, and about 26 bytes per delivered message. The Merkle hook
   keeps 32 bytes per message plus 16 per block, and the IGP 64 bytes per

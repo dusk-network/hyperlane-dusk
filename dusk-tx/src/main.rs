@@ -49,7 +49,7 @@ use hyperlane_dusk_types::drc20::{
     Account as Drc20Account, Allowance as Drc20Allowance, ApproveCall as Drc20ApproveCall,
     BalanceOf as Drc20BalanceOf,
 };
-use hyperlane_dusk_types::{DomainGasConfig, EthAddress, GasPaymentRecord};
+use hyperlane_dusk_types::{DomainGasConfig, EthAddress, GasPaymentRecord, RouteType};
 use rkyv::ser::serializers::AllocSerializer;
 use rkyv::ser::Serializer;
 use rkyv::Serialize;
@@ -94,10 +94,6 @@ const OWNER_CALL_GAS_LIMIT: u64 = 3_000_000;
 const PAY_FOR_GAS_GAS_LIMIT: u64 = 3_000_000;
 /// The first IGP `state_version` with `pay_for_gas` and `quote_pay_for_gas`.
 const IGP_TOP_UP_STATE_VERSION: u32 = 4;
-/// WarpNative's `state_version` in this checkout. Its DRC20 routes report
-/// others (WarpDrc20 8, WarpDrc20Collateral 7), so `transfer-remote
-/// --native` tells a native route by it.
-const WARP_NATIVE_STATE_VERSION: u32 = 5;
 /// The least dispatch credit the Mailbox takes for a payer with none, 0.01
 /// DUSK (the Mailbox's `MIN_NEW_PAYER_CREDIT`).
 const MIN_NEW_PAYER_CREDIT: u64 = 10_000_000;
@@ -3238,19 +3234,22 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// `transfer-remote --native` tells a native route by its
-    /// `state_version`, which every route answers, and never asks it for
-    /// `name` or `wrapped_token`, which only DRC20 routes have: both queries
-    /// failed, and the node logged each as an error. A DRC20 route is
-    /// refused before the key is read.
+    /// `transfer-remote` tells native and DRC20 routes apart by `route_type`,
+    /// which every route of this checkout answers, and never probes `name`,
+    /// `wrapped_token`, or `state_version`. Mismatched flags, legacy routes
+    /// without `route_type` (including historical v6 DRC20 routes), unknown
+    /// route types, and malformed replies all fail closed before quoting or
+    /// reading the key.
     #[tokio::test]
     async fn native_transfers_ask_the_route_nothing_it_lacks() {
         let route = "22".repeat(32);
-        let transfer = |url: &str| {
-            Cli::try_parse_from([
-                "dusk-tx",
-                "transfer-remote",
-                "--native",
+        let recipient = "33".repeat(20);
+        let transfer = |url: &str, native: bool| {
+            let mut args = vec!["dusk-tx", "transfer-remote"];
+            if native {
+                args.push("--native");
+            }
+            args.extend([
                 "--rues-url",
                 url,
                 "--keys",
@@ -3260,55 +3259,120 @@ mod tests {
                 "--destination",
                 "11155111",
                 "--recipient",
-                &"33".repeat(20),
+                &recipient,
                 "--amount",
                 "1000000000",
                 "--expected-chain-id",
                 "2",
-            ])
-            .unwrap()
-            .command
+            ]);
+            Cli::try_parse_from(args).unwrap().command
         };
-        let (url, server) = mock_rues(vec![
-            ("/chain_id", 200, vec![2]),
-            ("/enrolled_router", 200, vec![0x11; 32]),
-            ("/state_version", 200, super::rkyv_serialize(&5u32)),
-            (
-                "/quote_transfer_remote",
-                200,
-                super::rkyv_serialize(&6_000_000_000u64),
-            ),
-            ("/mailbox", 200, vec![0x44; 32]),
-            ("/fee_credit", 200, super::rkyv_serialize(&0u64)),
-            ("/memory_bytes", 200, super::rkyv_serialize(&(1u64 << 20))),
-        ]);
-        // It gets as far as the key, which doesn't exist (or its password,
-        // which a test of the password's sources may hold at the time).
-        let error = super::run(transfer(&url)).await.unwrap_err();
-        assert!(error.to_lowercase().contains("consensus"), "{error}");
-        let paths: Vec<String> = server
-            .join()
-            .unwrap()
-            .into_iter()
-            .map(|(path, _)| path)
-            .collect();
-        assert_eq!(paths.len(), 7, "{paths:?}");
-        assert!(
-            !paths
-                .iter()
-                .any(|path| path.ends_with("/name") || path.ends_with("/wrapped_token")),
-            "{paths:?}"
-        );
-
-        for version in [8u32, 7] {
+        for (native, route_type) in [
+            (true, super::RouteType::Native as u8),
+            (false, super::RouteType::Synthetic as u8),
+            (false, super::RouteType::Collateral as u8),
+        ] {
             let (url, server) = mock_rues(vec![
                 ("/chain_id", 200, vec![2]),
                 ("/enrolled_router", 200, vec![0x11; 32]),
-                ("/state_version", 200, super::rkyv_serialize(&version)),
+                ("/route_type", 200, super::rkyv_serialize(&route_type)),
+                (
+                    "/quote_transfer_remote",
+                    200,
+                    super::rkyv_serialize(&6_000_000_000u64),
+                ),
+                ("/mailbox", 200, vec![0x44; 32]),
+                ("/fee_credit", 200, super::rkyv_serialize(&0u64)),
+                ("/memory_bytes", 200, super::rkyv_serialize(&(1u64 << 20))),
             ]);
-            let error = super::run(transfer(&url)).await.unwrap_err();
+            // It gets as far as the key, which doesn't exist (or its password,
+            // which a test of the password's sources may hold at the time).
+            let error = super::run(transfer(&url, native)).await.unwrap_err();
+            assert!(error.to_lowercase().contains("consensus"), "{error}");
+            let paths: Vec<String> = server
+                .join()
+                .unwrap()
+                .into_iter()
+                .map(|(path, _)| path)
+                .collect();
+            assert_eq!(paths.len(), 7, "{paths:?}");
+            assert!(
+                !paths.iter().any(|path| path.ends_with("/name")
+                    || path.ends_with("/wrapped_token")
+                    || path.ends_with("/state_version")),
+                "{paths:?}"
+            );
+        }
+
+        // `--native` refuses synthetic and collateral routes before quoting.
+        for route_type in [
+            super::RouteType::Synthetic as u8,
+            super::RouteType::Collateral as u8,
+        ] {
+            let (url, server) = mock_rues(vec![
+                ("/chain_id", 200, vec![2]),
+                ("/enrolled_router", 200, vec![0x11; 32]),
+                ("/route_type", 200, super::rkyv_serialize(&route_type)),
+            ]);
+            let error = super::run(transfer(&url, true)).await.unwrap_err();
             assert!(error.contains("drop --native"), "{error}");
             assert_eq!(server.join().unwrap().len(), 3);
+        }
+
+        // Dropping `--native` refuses a native route before quoting.
+        let (url, server) = mock_rues(vec![
+            ("/chain_id", 200, vec![2]),
+            ("/enrolled_router", 200, vec![0x11; 32]),
+            (
+                "/route_type",
+                200,
+                super::rkyv_serialize(&(super::RouteType::Native as u8)),
+            ),
+        ]);
+        let error = super::run(transfer(&url, false)).await.unwrap_err();
+        assert!(error.contains("add --native"), "{error}");
+        assert_eq!(server.join().unwrap().len(), 3);
+
+        // Legacy routes without `route_type` (e.g. historical v6 DRC20
+        // routes), malformed replies, and unknown route_type values all fail
+        // closed before quoting or signing.
+        for native in [true, false] {
+            for (status, body, expected_msg) in [
+                (
+                    500,
+                    crate::rues::FAILED_QUERY_BODY.to_vec(),
+                    "Can't read route_type",
+                ),
+                (200, vec![], "Can't read route_type"),
+                (
+                    200,
+                    vec![0x99, super::RouteType::Native as u8],
+                    "expected 1-byte u8 reply, got 2 bytes",
+                ),
+                (
+                    200,
+                    vec![0x00, super::RouteType::Synthetic as u8],
+                    "expected 1-byte u8 reply, got 2 bytes",
+                ),
+                (
+                    200,
+                    super::rkyv_serialize(&(super::RouteType::Unused as u8)),
+                    "unrecognized route_type 0",
+                ),
+                (200, super::rkyv_serialize(&99u8), "unrecognized route_type 99"),
+            ] {
+                let (url, server) = mock_rues(vec![
+                    ("/chain_id", 200, vec![2]),
+                    ("/enrolled_router", 200, vec![0x11; 32]),
+                    ("/route_type", status, body),
+                ]);
+                let error = super::run(transfer(&url, native)).await.unwrap_err();
+                assert!(
+                    error.contains(expected_msg),
+                    "native={native}, status={status}: {error}"
+                );
+                assert_eq!(server.join().unwrap().len(), 3);
+            }
         }
     }
 
@@ -3427,7 +3491,11 @@ mod tests {
             let mut replies = vec![
                 ("/chain_id", 200, vec![2]),
                 ("/enrolled_router", 200, vec![0x11; 32]),
-                ("/state_version", 200, super::rkyv_serialize(&5u32)),
+                (
+                    "/route_type",
+                    200,
+                    super::rkyv_serialize(&(super::RouteType::Native as u8)),
+                ),
                 (
                     "/quote_transfer_remote",
                     200,
@@ -4216,8 +4284,8 @@ mod tests {
         use super::deployment::Value;
         let (result, requests) = deploy_hyperlane_with(None).await;
         result.unwrap();
-        // 2 + 10 + 30 + 1 before the read-back: its 10 owners and 40 views.
-        assert_eq!(requests.len(), 93, "{requests:?}");
+        // 2 + 10 + 30 + 1 before the read-back: its 10 owners and 41 views.
+        assert_eq!(requests.len(), 94, "{requests:?}");
         assert!(requests[43..]
             .iter()
             .all(|(path, _)| !path.contains("/transactions/")));
@@ -4257,7 +4325,7 @@ mod tests {
             );
             assert!(error.contains(&format!("{name} ")), "{error}");
             assert!(error.contains(expected), "{expected}: {error}");
-            assert_eq!(requests.len(), 93);
+            assert_eq!(requests.len(), 94);
         }
     }
 
@@ -9262,9 +9330,9 @@ async fn cmd_query(
         "u8" => {
             let result: u8 = if let Some(val) = arg_u32 {
                 let arg = u8::try_from(val).map_err(|_| "u8 query argument is out of range")?;
-                client.contract_query(&contract_id, method, &arg).await?
+                client.contract_query_u8(&contract_id, method, &arg).await?
             } else {
-                client.contract_query(&contract_id, method, &()).await?
+                client.contract_query_u8(&contract_id, method, &()).await?
             };
             let output = json!({ "success": true, "value": result });
             println!("{}", serde_json::to_string_pretty(&output).unwrap());
@@ -10710,37 +10778,38 @@ async fn cmd_transfer_remote(
         ));
     }
     // A native route takes the amount with the transaction, a DRC20 route
-    // from the token: either kind sent the other way fails on chain. A
-    // native route is told by its state_version, which every route answers,
-    // so it is never asked for a view only a DRC20 route has: that query
-    // would only fail, and the node logs every failed query as an error.
-    if native {
-        let version: u32 = client
-            .contract_query(&warp_bytes, "state_version", &())
-            .await
-            .map_err(|e| format!("Can't read the state version of {warp_contract_hex}: {e}"))?;
-        if version != WARP_NATIVE_STATE_VERSION {
-            return Err(format!(
-                "The route reports state_version {version}, not WarpNative's \
-                 {WARP_NATIVE_STATE_VERSION}: if it bridges a DRC20 token, drop --native"
-            ));
+    // from the token: either kind sent the other way fails on chain. Every
+    // route of this checkout answers `route_type` (1 native, 2 synthetic,
+    // 3 collateral), so neither kind is asked for a view it lacks, and
+    // `--native` cannot mistake an older DRC20 route with the same
+    // `state_version` for WarpNative.
+    let route_type: u8 = client
+        .contract_query_u8(&warp_bytes, "route_type", &())
+        .await
+        .map_err(|e| {
+            format!(
+                "Can't read route_type of {warp_contract_hex} (an older route without \
+                 route_type must be redeployed): {e}"
+            )
+        })?;
+    match (native, route_type) {
+        (true, k) if k == RouteType::Native as u8 => {}
+        (true, k) if k == RouteType::Synthetic as u8 || k == RouteType::Collateral as u8 => {
+            return Err(
+                "This route bridges a DRC20 token, not native DUSK: drop --native".into(),
+            );
         }
-    } else {
-        // A synthetic route has a `name`, a collateral route a
-        // `wrapped_token`.
-        let bridges_token = client
-            .contract_query::<_, String>(&warp_bytes, "name", &())
-            .await
-            .is_ok()
-            || client
-                .contract_query::<_, [u8; 32]>(&warp_bytes, "wrapped_token", &())
-                .await
-                .is_ok();
-        if !bridges_token {
+        (false, k) if k == RouteType::Synthetic as u8 || k == RouteType::Collateral as u8 => {}
+        (false, k) if k == RouteType::Native as u8 => {
             return Err(
                 "This route bridges native DUSK: add --native so the amount goes with the transaction"
                     .into(),
             );
+        }
+        (_, other) => {
+            return Err(format!(
+                "Route {warp_contract_hex} reports unrecognized route_type {other}"
+            ));
         }
     }
     let recipient_hex = hex::encode(recipient);

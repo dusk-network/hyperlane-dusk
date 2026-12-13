@@ -26,9 +26,9 @@ use std::future::Future;
 use std::time::Duration;
 
 use dusk_core::abi::ContractId;
-use hyperlane_dusk_types::{DomainGasConfig, EthAddress, H256};
+use hyperlane_dusk_types::{DomainGasConfig, EthAddress, RouteType, H256};
 
-use crate::rues::{rkyv_deserialize, rkyv_serialize, RuesClient};
+use crate::rues::{decode_exact_u8, rkyv_deserialize, rkyv_serialize, RuesClient};
 
 /// The `state_version` each contract of this checkout reports, by its crate
 /// under `contracts/`. `scripts/test-deploy-scripts.py` checks them against
@@ -43,9 +43,9 @@ pub const STATE_VERSIONS: [(&str, u32); 12] = [
     ("mailbox", 6),
     ("validator-announce", 3),
     ("igp", 4),
-    ("warp-drc20", 8),
-    ("warp-native", 5),
-    ("warp-drc20-collateral", 7),
+    ("warp-drc20", 9),
+    ("warp-native", 6),
+    ("warp-drc20-collateral", 8),
 ];
 
 /// Module types the ISMs report (Hyperlane's `IsmType`).
@@ -181,6 +181,7 @@ impl Deployed for TokenRoute {
                 "state_version",
                 Value::U32(state_version("warp-drc20-collateral")),
             ),
+            ("route_type", Value::U8(RouteType::Collateral as u8)),
             ("owner", Value::Owner(Some(self.owner))),
             ("mailbox", Value::Bytes32(self.mailbox.to_bytes())),
             ("wrapped_token", Value::Bytes32(self.token.id.to_bytes())),
@@ -323,7 +324,7 @@ impl Value {
         Ok(match self {
             Self::Bytes32(_) => Self::Bytes32(rkyv_deserialize(bytes)?),
             Self::Owner(_) => Self::Owner(rkyv_deserialize(bytes)?),
-            Self::U8(_) => Self::U8(rkyv_deserialize(bytes)?),
+            Self::U8(_) => Self::U8(decode_exact_u8(bytes)?),
             Self::U32(_) => Self::U32(rkyv_deserialize(bytes)?),
             Self::U64(_) => Self::U64(rkyv_deserialize(bytes)?),
             Self::Bool(_) => Self::Bool(rkyv_deserialize(bytes)?),
@@ -575,10 +576,10 @@ pub fn checks(sent: &Sent) -> Vec<Check> {
         ("IGP", *igp, "beneficiary", Value::Bytes32(sent.owner)),
     ]);
 
-    // (route name, route, its crate), each read as the routes share.
-    let mut routes: Vec<(&'static str, ContractId, &'static str)> = Vec::new();
+    // (route name, route, its crate, its RouteType), each read as the routes share.
+    let mut routes: Vec<(&'static str, ContractId, &'static str, RouteType)> = Vec::new();
     if let Some((route, name, symbol, decimals)) = &sent.warp_drc20 {
-        routes.push(("WarpDrc20", *route, "warp-drc20"));
+        routes.push(("WarpDrc20", *route, "warp-drc20", RouteType::Synthetic));
         views.extend([
             ("WarpDrc20", *route, "name", Value::Text(name.clone())),
             ("WarpDrc20", *route, "symbol", Value::Text(symbol.clone())),
@@ -586,15 +587,21 @@ pub fn checks(sent: &Sent) -> Vec<Check> {
         ]);
     }
     if let Some(route) = sent.warp_native {
-        routes.push(("WarpNative", route, "warp-native"));
+        routes.push(("WarpNative", route, "warp-native", RouteType::Native));
     }
     if let Some((route, token)) = sent.warp_collateral {
-        routes.push(("WarpCollateral", route, "warp-drc20-collateral"));
+        routes.push((
+            "WarpCollateral",
+            route,
+            "warp-drc20-collateral",
+            RouteType::Collateral,
+        ));
         views.push(("WarpCollateral", route, "wrapped_token", id(token)));
     }
-    for &(name, route, kind) in &routes {
+    for &(name, route, kind, route_type) in &routes {
         views.extend([
             (name, route, "state_version", version(kind)),
+            (name, route, "route_type", Value::U8(route_type as u8)),
             (name, route, "owner", owner.clone()),
             (name, route, "mailbox", id(sent.mailbox)),
             (name, route, "hook", Value::Bytes32(NONE)),
@@ -638,7 +645,7 @@ pub fn checks(sent: &Sent) -> Vec<Check> {
     if let Some(token) = &sent.canonical_token {
         checks.extend(token_checks("CollateralToken", token));
     }
-    for &(name, route, _) in &routes {
+    for &(name, route, _, _) in &routes {
         for domain in sent.router_domains() {
             checks.push(with_domain(
                 name,
@@ -977,6 +984,7 @@ mod tests {
             "IGP owner",
             "IGP beneficiary",
             "IGP domain_gas_config(11155111)",
+            "WarpNative route_type",
             "WarpNative owner",
             "WarpNative mailbox",
             "WarpNative hook",
@@ -1051,6 +1059,7 @@ mod tests {
             "Token has_role(minter, the deployer)",
             "Token has_role(pauser, the deployer)",
             "WarpCollateral state_version",
+            "WarpCollateral route_type",
             "WarpCollateral owner",
             "WarpCollateral mailbox",
             "WarpCollateral wrapped_token",
@@ -1217,6 +1226,22 @@ mod tests {
             )),
             "{error}"
         );
+    }
+
+    /// An oversized reply whose trailing byte matches an expected `u8` (such
+    /// as `route_type` or `module_type`) must be rejected rather than reading
+    /// only the last byte as rkyv's root.
+    #[tokio::test]
+    async fn an_oversized_u8_reply_is_refused() {
+        let sent = testnet();
+        let mut node = FakeNode::honest(&sent);
+        let check = checks(&sent)
+            .into_iter()
+            .find(|c| c.name == "WarpNative" && c.method == "route_type")
+            .unwrap();
+        node.answer(&check, Ok(vec![0x99, RouteType::Native as u8]));
+        let error = read_back(&node, &sent).await.unwrap_err();
+        assert!(error.contains("expected 1-byte u8 reply, got 2 bytes"), "{error}");
     }
 
     /// A node briefly unavailable doesn't fail the read-back: each read is

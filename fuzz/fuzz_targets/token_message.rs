@@ -2,14 +2,16 @@
 
 //! Warp transfer bodies (`types::token_message`) against `TokenMessage.sol`
 //! (`abi.encodePacked(bytes32 recipient, uint256 amount, bytes metadata)`),
-//! with the amount read as the full uint256, and the hook metadata gas limit
-//! (`types::metadata`).
+//! with the amount read as the full uint256, the hook metadata gas limit
+//! (`types::metadata`), and the payload of a contract's transfer
+//! (`types::contract_transfer`).
 
 #![no_main]
 
 use hyperlane_dusk_fuzz::Reader;
 use hyperlane_dusk_types::metadata::{gas_limit, DEFAULT_GAS_USAGE};
 use hyperlane_dusk_types::token_message::{decode, encode, encode_with_metadata};
+use hyperlane_dusk_types::{decode_contract_transfer, encode_contract_transfer};
 use libfuzzer_sys::fuzz_target;
 
 /// The uint256 amount of a TokenMessage as a u64, if it fits; computed
@@ -28,6 +30,23 @@ fn reference_amount(amount: &[u8]) -> Option<u64> {
         value = (value << 8) | u128::from(*byte);
     }
     u64::try_from(value).ok()
+}
+
+/// The destination, recipient and amount of a contract transfer payload,
+/// if `data` is one: the tag and 44 bytes of fields, read without the
+/// crate's offsets.
+fn reference_contract_transfer(data: &[u8]) -> Option<(u32, [u8; 32], u64)> {
+    let fields = data.strip_prefix(b"HLWR")?;
+    if fields.len() != 4 + 32 + 8 {
+        return None;
+    }
+    let (destination, fields) = fields.split_at(4);
+    let (recipient, amount) = fields.split_at(32);
+    Some((
+        destination.iter().fold(0, |value, byte| (value << 8) | u32::from(*byte)),
+        recipient.try_into().unwrap(),
+        amount.iter().fold(0, |value, byte| (value << 8) | u64::from(*byte)),
+    ))
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -80,6 +99,40 @@ fuzz_target!(|data: &[u8]| {
         let mut too_big = plain.clone();
         too_big[32 + byte] |= high_bits;
         assert!(decode(&too_big).is_none(), "high byte {byte} set to {high_bits:#04x}");
+    }
+
+    // Arbitrary payloads, as `transfer_remote_from_contract` receives them:
+    // only the tag and 44 bytes of fields decode, and nothing is lost.
+    let reference = reference_contract_transfer(data);
+    assert_eq!(
+        decode_contract_transfer(data).map(|t| (t.destination, t.recipient, t.amount)),
+        reference
+    );
+    if let Some((destination, recipient, amount)) = reference {
+        assert_eq!(
+            encode_contract_transfer(destination, recipient, amount).as_slice(),
+            data
+        );
+    }
+
+    // Arbitrary fields, as a contract encodes them. A byte less, a byte
+    // more or another tag is refused.
+    let destination = metadata
+        .get(..4)
+        .map_or(0, |bytes| u32::from_le_bytes(bytes.try_into().unwrap()));
+    let payload = encode_contract_transfer(destination, recipient, amount);
+    assert_eq!(
+        reference_contract_transfer(&payload),
+        Some((destination, recipient, amount))
+    );
+    assert!(decode_contract_transfer(&payload[..payload.len() - 1]).is_none());
+    let mut longer = payload.to_vec();
+    longer.push(high_bits);
+    assert!(decode_contract_transfer(&longer).is_none());
+    for byte in 0..4 {
+        let mut other_tag = payload;
+        other_tag[byte] ^= high_bits;
+        assert!(decode_contract_transfer(&other_tag).is_none());
     }
 
     // Hook metadata: the first 8 bytes, little endian, or the default.

@@ -11,6 +11,10 @@
 //! call also emits a `call_failed` event with the function and the error,
 //! which stays in the receipt, flagged, when the callback's state rolls
 //! back. It can also make calls from its `init`, while it is deployed.
+//!
+//! It also stands in for an honest contract that bridges through a warp
+//! route (`bridge`), on its own or from `handle` as a pool that sends on what
+//! it receives (`set_pool`).
 
 #![no_std]
 #![cfg(target_family = "wasm")]
@@ -31,10 +35,10 @@ mod redteam_attacker {
     use alloc::vec::Vec;
 
     use dusk_core::abi::{self, ContractError, ContractId, CONTRACT_ID_BYTES};
-    use dusk_core::transfer::ReceiveFromContract;
+    use dusk_core::transfer::{ContractToContract, ReceiveFromContract, TRANSFER_CONTRACT};
 
     use hyperlane_dusk_types::drc20::Account;
-    use hyperlane_dusk_types::H256;
+    use hyperlane_dusk_types::{encode_contract_transfer, MessageId, H256};
 
     /// Zero contract ID: "use the Mailbox default ISM".
     const ZERO_CONTRACT: ContractId = ContractId::from_bytes([0u8; CONTRACT_ID_BYTES]);
@@ -58,6 +62,10 @@ mod redteam_attacker {
 
     /// One raw call: target, function name, rkyv-serialized argument.
     type Action = (ContractId, String, Vec<u8>);
+
+    /// A transfer through a warp route: the route, whether it bridges native
+    /// DUSK, the destination domain, the recipient and the amount.
+    type Bridge = (ContractId, bool, u32, H256, u64);
 
     /// Topic of the event a failed call emits, with `(function, error)`.
     const CALL_FAILED: &str = "call_failed";
@@ -97,6 +105,10 @@ mod redteam_attacker {
         received: u64,
         /// Busy-loop rounds run by `interchain_security_module`.
         ism_burn: u64,
+        /// The transfer `handle` makes after its configured calls.
+        pool: Option<Bridge>,
+        /// The ID of every message `bridge` dispatched, in order.
+        bridged: Vec<MessageId>,
     }
 
     impl RedteamAttacker {
@@ -113,6 +125,8 @@ mod redteam_attacker {
                 posts: 0,
                 received: 0,
                 ism_burn: 0,
+                pool: None,
+                bridged: Vec::new(),
             }
         }
 
@@ -209,10 +223,86 @@ mod redteam_attacker {
             true
         }
 
-        /// Recipient handle callback.
+        /// Recipient handle callback. A pool then sends on what it holds.
         pub fn handle(&mut self, _origin: u32, _sender: H256, _body: Vec<u8>) {
             self.handled += 1;
             self.fire(HANDLE);
+            if let Some((route, native, destination, recipient, amount)) = self.pool {
+                self.bridge(route, native, destination, recipient, amount);
+            }
+        }
+
+        /// Makes every later `handle` bridge `amount` through `route`, as
+        /// [`Self::bridge`] does.
+        pub fn set_pool(
+            &mut self,
+            route: ContractId,
+            native: bool,
+            destination: u32,
+            recipient: H256,
+            amount: u64,
+        ) {
+            self.pool = Some((route, native, destination, recipient, amount));
+        }
+
+        /// Bridges `amount` of this contract's own DUSK (`native`) or
+        /// tokens through the warp route `route`, as a contract does.
+        ///
+        /// It first claims whatever the route holds in escrow for it. It
+        /// pays the quoted dispatch fee, and on a native route the amount,
+        /// out of its DUSK balance through the transfer contract
+        /// (`transfer_remote_from_contract`); when there is nothing to pay
+        /// it calls `transfer_remote`. Either way the Mailbox must then
+        /// hold exactly one more message, whose ID it records and returns.
+        pub fn bridge(
+            &mut self,
+            route: ContractId,
+            native: bool,
+            destination: u32,
+            recipient: H256,
+            amount: u64,
+        ) -> MessageId {
+            let this = abi::self_id().to_bytes();
+            let pending: u64 =
+                abi::call(route, "pending_balance", &(this,)).expect("pool: pending_balance");
+            if pending > 0 {
+                let (): () = abi::call(route, "claim_pending_contract", &())
+                    .expect("pool: claim_pending_contract");
+            }
+
+            let transfer = (destination, recipient, amount);
+            let fee: u64 =
+                abi::call(route, "quote_transfer_remote", &transfer).expect("pool: quote");
+            let value = if native { amount + fee } else { fee };
+            let mailbox: ContractId = abi::call(route, "mailbox", &()).expect("pool: mailbox");
+            let nonce: u32 = abi::call(mailbox, "nonce", &()).expect("pool: nonce");
+            if value == 0 {
+                let _: MessageId =
+                    abi::call(route, "transfer_remote", &transfer).expect("pool: transfer_remote");
+            } else {
+                let payment = ContractToContract {
+                    contract: route,
+                    value,
+                    fn_name: String::from("transfer_remote_from_contract"),
+                    data: encode_contract_transfer(destination, recipient, amount).to_vec(),
+                };
+                let (): () = abi::call(TRANSFER_CONTRACT, "contract_to_contract", &payment)
+                    .expect("pool: transfer_remote_from_contract");
+            }
+            let dispatched: u32 = abi::call(mailbox, "nonce", &()).expect("pool: nonce");
+            assert!(
+                dispatched == nonce + 1,
+                "pool: the transfer must dispatch exactly one message"
+            );
+            let id: MessageId =
+                abi::call(mailbox, "dispatched_id", &(nonce,)).expect("pool: dispatched_id");
+            self.bridged.push(id);
+            id
+        }
+
+        /// Returns the ID of every message `bridge` dispatched, in order.
+        pub fn bridged(&self) -> Vec<MessageId> {
+            self.bridged.clone()
         }
 
         /// Native escrow callback from a route's contract-claim path.

@@ -72,7 +72,10 @@ implemented. The agents return an explicit error if a deployment points at one.
   someone sent a transfer to.
 - **Paying fees.** Dusk has no `msg.value`. A warp transfer's Moonlight
   deposit includes the quoted dispatch fee (for native DUSK, the amount plus
-  the fee), and the route passes the fee on to the Mailbox. Contracts and
+  the fee), and the route passes the fee on to the Mailbox. A contract
+  can't claim a transaction's deposit, so it sends the same DUSK to the
+  route's `transfer_remote_from_contract` through the transfer contract
+  ([docs/security.md](docs/security.md#known-limitations)). Contracts and
   accounts that call `dispatch` directly prepay Mailbox credit with
   `fund_dispatch` instead, and can withdraw what they don't use. A top-up
   of a message's gas payment (`pay_for_gas`) is paid from its
@@ -81,8 +84,9 @@ implemented. The agents return an explicit error if a deployment points at one.
   The Mailbox holds an explicit guard across hook calls during dispatch, and
   refuses `process` from any contract, so a recipient can't call back into
   it; it also marks a message delivered before any external call. The
-  collateral route holds a guard across `transfer_remote`, `handle` and its
-  claims, since its token can call back into it.
+  collateral route holds a guard across `transfer_remote`,
+  `transfer_remote_from_contract`, `handle` and its claims, since its token
+  can call back into it.
 - **No upgrades.** Contract IDs are deterministic and contracts are
   immutable. An upgrade means a new deployment plus a config migration.
 - **Storage.** A contract's state is its wasm32 memory, at most 4 GiB, and

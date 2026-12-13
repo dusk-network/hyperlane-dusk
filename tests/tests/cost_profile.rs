@@ -46,7 +46,7 @@ use dusk_core::abi::ContractId;
 use dusk_core::dusk;
 use dusk_core::signatures::bls::{PublicKey as AccountPublicKey, SecretKey as AccountSecretKey};
 use dusk_core::transfer::data::ContractCall;
-use dusk_core::transfer::Transaction;
+use dusk_core::transfer::{ContractToContract, Transaction, TRANSFER_CONTRACT};
 use dusk_core::LUX;
 use dusk_vm::{CallReceipt, CallTree, ContractData};
 use rand::rngs::StdRng;
@@ -56,7 +56,8 @@ use secp256k1::{Message as SecpMessage, Secp256k1, SecretKey as SecpSecretKey};
 
 use hyperlane_dusk_types::drc20::{Account, ApproveCall, TransferCall, TransferFromCall};
 use hyperlane_dusk_types::{
-    checkpoint, message, token_message, DomainGasConfig, EthAddress, H256, VERSION,
+    checkpoint, encode_contract_transfer, message, token_message, DomainGasConfig, EthAddress,
+    H256, VERSION,
 };
 
 mod test_session;
@@ -927,6 +928,15 @@ const BUDGETS: &[(&str, &[u64])] = &[
     ("MerkleTreeHook root", &[259_502, 36]),
     ("MerkleTreeHook state_version", &[87, 5]),
     ("MerkleTreeHook tree", &[5_110, 1_131]),
+    ("Pool delivery on WarpDrc20, 1 of 6 signatures", &[2_650_970, 725_457, 43, 10, 19, 3_062, 528]),
+    ("Pool delivery on WarpDrc20, 3 of 6 signatures", &[3_092_033, 1_155_787, 43, 10, 19, 3_062, 669]),
+    ("Pool delivery on WarpDrc20, 6 of 6 signatures", &[3_784_666, 1_831_955, 43, 10, 19, 3_062, 885]),
+    ("Pool delivery on WarpDrc20Collateral, 1 of 6 signatures", &[2_661_923, 736_410, 51, 10, 19, 3_062, 528]),
+    ("Pool delivery on WarpDrc20Collateral, 3 of 6 signatures", &[3_144_176, 1_207_930, 51, 10, 19, 3_062, 669]),
+    ("Pool delivery on WarpDrc20Collateral, 6 of 6 signatures", &[3_804_839, 1_852_129, 51, 10, 19, 3_062, 885]),
+    ("Pool delivery on WarpNative, 1 of 6 signatures", &[2_628_755, 703_242, 45, 10, 18, 2_252, 528]),
+    ("Pool delivery on WarpNative, 3 of 6 signatures", &[3_095_052, 1_158_806, 45, 10, 18, 2_252, 669]),
+    ("Pool delivery on WarpNative, 6 of 6 signatures", &[3_770_795, 1_818_085, 45, 10, 18, 2_252, 885]),
     ("ProtocolFee beneficiary", &[215, 36]),
     ("ProtocolFee claim", &[1_958_939, 53_568, 1, 3, 2, 1_008, 275]),
     ("ProtocolFee claimable_fees", &[104, 9]),
@@ -990,6 +1000,7 @@ const BUDGETS: &[(&str, &[u64])] = &[
     ("WarpDrc20 transfer_from", &[2_005_702, 64_889, 0, 2, 2, 1_179, 724]),
     ("WarpDrc20 transfer_ownership", &[1_950_254, 39_886, 0, 2, 2, 817, 325]),
     ("WarpDrc20 transfer_remote", &[2_277_606, 356_420, 27, 7, 15, 2_587, 445]),
+    ("WarpDrc20 transfer_remote_from_contract", &[2_270_609, 346_474, 28, 9, 15, 2_407, 511]),
     ("WarpDrc20 withdraw_dispatch_credit", &[61_634_142, 59_708_501, 2, 4, 3, 1_111, 525]),
     ("WarpDrc20Collateral claim_pending", &[1_972_009, 65_632, 5, 3, 4, 1_304, 284]),
     ("WarpDrc20Collateral claim_pending_contract, by the red-team contract", &[1_942_931, 29_942, 6, 4, 3, 1_249, 366]),
@@ -1019,6 +1030,7 @@ const BUDGETS: &[(&str, &[u64])] = &[
     ("WarpDrc20Collateral state_version", &[87, 5]),
     ("WarpDrc20Collateral transfer_ownership", &[1_950_254, 39_886, 0, 2, 2, 817, 325]),
     ("WarpDrc20Collateral transfer_remote", &[2_300_753, 379_567, 30, 7, 15, 2_587, 445]),
+    ("WarpDrc20Collateral transfer_remote_from_contract", &[2_293_050, 368_916, 31, 9, 15, 2_407, 511]),
     ("WarpDrc20Collateral withdraw_dispatch_credit", &[61_634_724, 59_709_084, 2, 4, 3, 1_111, 525]),
     ("WarpDrc20Collateral wrapped_token", &[215, 36]),
     ("WarpNative claim_pending", &[1_961_796, 55_353, 1, 3, 4, 1_133, 284]),
@@ -1050,6 +1062,7 @@ const BUDGETS: &[(&str, &[u64])] = &[
     ("WarpNative transfer_ownership", &[1_950_254, 39_886, 0, 2, 2, 817, 325]),
     ("WarpNative transfer_remote", &[2_237_716, 316_592, 27, 7, 14, 2_131, 445]),
     ("WarpNative transfer_remote, first message on the Mailbox", &[2_242_940, 321_839, 27, 7, 14, 2_131, 445]),
+    ("WarpNative transfer_remote_from_contract", &[2_275_488, 351_292, 28, 9, 14, 1_952, 511]),
     ("WarpNative withdraw_dispatch_credit", &[61_634_142, 59_708_501, 2, 4, 3, 1_111, 525]),
 ];
 
@@ -1494,6 +1507,150 @@ fn relayed_process_fits_its_budgets_and_the_relayer_limit() {
             0,
         ),
     );
+    p.check();
+}
+
+/// The least gas limit, in `lo + 1..=hi`, at which the relayer's `process`
+/// of `args` succeeds on the state `open` opens, as it does at `hi` and
+/// doesn't at `lo`. Every attempt starts from the same state.
+fn least_process_limit(
+    open: &impl Fn() -> TestSession,
+    args: &(Vec<u8>, Vec<u8>),
+    (mut lo, mut hi): (u64, u64),
+) -> u64 {
+    let succeeds = |gas_limit: u64| {
+        open()
+            .call_public_with_gas_limit::<_, ()>(
+                &RELAYER_SK,
+                MAILBOX_ID,
+                "process",
+                args,
+                gas_limit,
+            )
+            .is_ok()
+    };
+    assert!(!succeeds(lo), "process succeeded with {lo} gas");
+    assert!(succeeds(hi), "process failed with {hi} gas");
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if succeeds(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
+/// Who a contract's transfers go to on the remote chain.
+const ONWARD: H256 = [0xEE; 32];
+
+/// The pool's `handle` on `route`: it claims `amount` from escrow and
+/// bridges it on.
+fn standing_order(net: &mut Net, route: ContractId, amount: u64) {
+    net.deliver(route, ATTACKER_ID.to_bytes(), amount);
+    net.call(
+        &OWNER_SK,
+        ATTACKER_ID,
+        "set_pool",
+        &(route, route == NATIVE_ID, REMOTE_DOMAIN, ONWARD, amount),
+        0,
+    );
+}
+
+/// What a contract pays to bridge: `transfer_remote_from_contract` on its
+/// own, and the whole delivery to a pool contract whose `handle` claims its
+/// escrow on a route, quotes the onward transfer and sends it with
+/// `transfer_remote_from_contract`, through the deployed hooks. The red-team
+/// contract is the pool.
+///
+/// A call forwards at most 93% of the gas it has left, so a transaction
+/// needs a higher gas limit than the gas it spends: the least limit each
+/// delivery works with is found by trying it from the same state.
+#[test]
+fn contract_transfers_and_pool_deliveries_fit_their_budgets() {
+    const AMOUNT: u64 = 1_000;
+    let mut net = Net::new();
+    let mut p = Profile::default();
+    let pool_dusk = dusk(100.0);
+    net.call(
+        &OWNER_SK,
+        ATTACKER_ID,
+        "run",
+        &(vec![action(TRANSFER_CONTRACT, "deposit", &pool_dusk)], true),
+        pool_dusk,
+    );
+    run(
+        &mut net,
+        vec![action(
+            TOKEN_ID,
+            "approve",
+            &ApproveCall {
+                spender: Account::Contract(COLLATERAL_ID),
+                amount: u64::MAX,
+            },
+        )],
+    );
+
+    for threshold in [1u8, 3, 6] {
+        net.set_threshold(threshold);
+        for route in ROUTES {
+            standing_order(&mut net, route, AMOUNT);
+            let encoded = net.message([0xAB; 32], ATTACKER_ID, &[]);
+            let args = (net.metadata(&encoded), encoded);
+            let open = net.s.fork();
+            net.s = open();
+            let row = format!(
+                "Pool delivery on {}, {threshold} of 6 signatures",
+                route_name(route)
+            );
+            let measured = p.tx(
+                &row,
+                measure_raw(
+                    &mut net,
+                    &RELAYER_SK,
+                    MAILBOX_ID,
+                    "process",
+                    archive(&args),
+                    0,
+                ),
+            );
+            let least =
+                least_process_limit(&open, &args, (measured.tx_gas - 1, 2 * measured.tx_gas));
+            println!("cost|{row}|least gas limit|{least}");
+            assert!(
+                least <= RELAYER_GAS_LIMIT,
+                "{row}: needs a {least} gas limit, more than the relayer's {RELAYER_GAS_LIMIT}"
+            );
+        }
+    }
+
+    for route in ROUTES {
+        if route != NATIVE_ID {
+            net.deliver(route, ATTACKER_ID.to_bytes(), AMOUNT);
+            run(&mut net, vec![action(route, "claim_pending_contract", &())]);
+        }
+        let transfer = ContractToContract {
+            contract: route,
+            value: transfer_deposit(&mut net, route, AMOUNT),
+            fn_name: String::from("transfer_remote_from_contract"),
+            data: encode_contract_transfer(REMOTE_DOMAIN, ONWARD, AMOUNT).to_vec(),
+        };
+        p.tx(
+            &format!("{} transfer_remote_from_contract", route_name(route)),
+            measure(
+                &mut net,
+                &OWNER_SK,
+                ATTACKER_ID,
+                "run",
+                &(
+                    vec![action(TRANSFER_CONTRACT, "contract_to_contract", &transfer)],
+                    true,
+                ),
+                0,
+            ),
+        );
+    }
     p.check();
 }
 

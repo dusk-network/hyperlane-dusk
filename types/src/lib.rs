@@ -20,6 +20,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 
 pub mod checkpoint;
 pub mod caller;
+pub mod contract_transfer;
 #[cfg(feature = "drc20")]
 pub mod drc20;
 pub mod events;
@@ -29,6 +30,11 @@ pub mod metadata;
 pub mod signature;
 pub mod storage;
 pub mod token_message;
+
+pub use contract_transfer::{
+    decode_contract_transfer, encode_contract_transfer, ContractTransfer, CONTRACT_TRANSFER_LEN,
+    CONTRACT_TRANSFER_TAG,
+};
 
 /// Hyperlane protocol version.
 pub const VERSION: u8 = 3;
@@ -109,6 +115,20 @@ pub enum HookType {
     FallbackRouting = 5,
     /// Protocol fee hook.
     ProtocolFee = 6,
+}
+
+/// Warp route types, reported by each route's `route_type` view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RouteType {
+    /// Unused (reserved so zero is never a valid route type).
+    Unused = 0,
+    /// Native DUSK warp route (`WarpNative`).
+    Native = 1,
+    /// Synthetic DRC20 warp route (`WarpDrc20`).
+    Synthetic = 2,
+    /// Collateral-backed DRC20 warp route (`WarpDrc20Collateral`).
+    Collateral = 3,
 }
 
 /// Per-domain gas configuration for the IGP hook.

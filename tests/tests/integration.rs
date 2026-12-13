@@ -17,7 +17,9 @@ use dusk_bytes::Serializable;
 use dusk_core::abi::{ContractError, ContractId};
 use dusk_core::dusk;
 use dusk_core::signatures::bls::{PublicKey as AccountPublicKey, SecretKey as AccountSecretKey};
-use dusk_core::transfer::ReceiveFromContract;
+use dusk_core::transfer::{
+    ContractToAccount, ContractToContract, ReceiveFromContract, TRANSFER_CONTRACT,
+};
 use dusk_data_driver::ConvertibleContract;
 use dusk_vm::{CallReceipt, Error as VMError};
 use rand::rngs::StdRng;
@@ -30,8 +32,8 @@ use hyperlane_dusk_types::drc20::{
     BalanceOf as Drc20BalanceOf,
 };
 use hyperlane_dusk_types::{
-    events, message, token_message, DomainGasConfig, EthAddress, GasPaymentRecord, MessageId, H256,
-    VERSION,
+    encode_contract_transfer, events, message, token_message, DomainGasConfig, EthAddress,
+    GasPaymentRecord, MessageId, RouteType, H256, VERSION,
 };
 
 mod test_session;
@@ -4416,7 +4418,7 @@ fn test_warp_drc20_init() {
             .direct_call::<_, u32>(WARP_DRC20_ID, "state_version", &())
             .expect("state_version should succeed")
             .data,
-        8
+        9
     );
 }
 
@@ -4524,7 +4526,7 @@ fn test_warp_native_init() {
             .direct_call::<_, u32>(WARP_NATIVE_ID, "state_version", &())
             .expect("state_version should succeed")
             .data,
-        5
+        6
     );
 }
 
@@ -4638,7 +4640,7 @@ fn test_warp_collateral_init() {
         .direct_call::<_, u32>(WARP_DRC20_COLLATERAL_ID, "state_version", &())
         .expect("state_version should succeed")
         .data;
-    assert_eq!(state_version, 7);
+    assert_eq!(state_version, 8);
 }
 
 #[test]
@@ -10927,7 +10929,7 @@ fn test_withdrawal_to_a_forged_twin_pays_the_canonical_key() {
 #[test]
 fn test_warp_drc20_balances_and_allowances_use_account_ids() {
     let (mut session, remote_router) = session_with_warp_drc20_flow();
-    assert_eq!(state_version(&mut session, WARP_DRC20_ID), 8);
+    assert_eq!(state_version(&mut session, WARP_DRC20_ID), 9);
     let owner = Drc20Account::moonlight(&OWNER_PK);
     let relayer = Drc20Account::moonlight(&RELAYER_PK);
     let contract = Drc20Account::Contract(TEST_RECIPIENT_ID);
@@ -11870,4 +11872,1138 @@ fn known_limitation_collateral_route_over_warp_drc20_stops_paying_new_holders_at
         ),
         5
     );
+}
+
+// =============================================================================
+// Contract-initiated transfers (`transfer_remote_from_contract`)
+// =============================================================================
+//
+// The red-team contract is the calling contract in these tests: a pool with
+// DUSK and tokens of its own, which it bridges by sending the DUSK a
+// transfer needs through the transfer contract.
+
+/// The routes a contract bridges through: native DUSK, the synthetic token,
+/// and a collateral route over the pinned canonical DRC20.
+const CONTRACT_ROUTES: [Route; 3] = [Route::Native, Route::Synthetic, Route::CanonicalCollateral];
+const CONTRACT_ROUTER: H256 = [0xC7; 32];
+const POOL_RECIPIENT: H256 = [0xD7; 32];
+/// DUSK the pool holds for dispatch fees and native transfers: 0.1 DUSK.
+const POOL_DUSK: u64 = 100_000_000;
+/// Tokens the pool holds on a token route.
+const POOL_TOKENS: u64 = 1_000_000;
+/// DUSK the native route holds from earlier transfers.
+const NATIVE_CUSTODY: u64 = 5_000_000;
+/// A second contract, with DUSK and no tokens.
+const BYSTANDER_ID: ContractId = ContractId::from_bytes([43; 32]);
+/// A hook a route's owner nominates.
+const ROUTE_HOOK_ID: ContractId = ContractId::from_bytes([44; 32]);
+
+const FROM_CONTRACT: &str = "transfer_remote_from_contract";
+const UNAUTHENTICATED_TRANSFER: &str = "Hyperlane: unauthenticated contract transfer";
+const INVALID_TRANSFER_DATA: &str = "Hyperlane: invalid contract transfer data";
+const GUARD_REFUSAL: &str = "WarpCollateral: reentrant call";
+
+/// `route` behind the production hooks (`fees`: the required aggregation of
+/// the MerkleTreeHook and a 1,000 LUX ProtocolFee, and the IGP) or behind
+/// hooks that charge nothing. The red-team contract holds `pool_dusk` DUSK
+/// and, on a token route, `POOL_TOKENS`, which the collateral route may
+/// take. The native route holds `NATIVE_CUSTODY`.
+fn contract_route_session(route: Route, fees: bool, pool_dusk: u64) -> TestSession {
+    let mut session = if fees {
+        session_with_hooks()
+    } else {
+        HyperlaneSession::new().session
+    };
+    let routers = vec![(REMOTE_DOMAIN, CONTRACT_ROUTER)];
+    rt_deploy(&mut session);
+    match route {
+        Route::Native => {
+            session
+                .deploy(
+                    WARP_NATIVE_BYTECODE,
+                    dusk_vm::ContractData::builder()
+                        .owner(DEPLOYER)
+                        .init_arg(&(MAILBOX_ID, *OWNER_ID, routers))
+                        .contract_id(WARP_NATIVE_ID),
+                )
+                .expect("Deploying WarpNative should succeed");
+            let fee = transfer_quote(&mut session, route, NATIVE_CUSTODY);
+            session
+                .call_public_with_deposit::<_, MessageId>(
+                    &OWNER_SK,
+                    WARP_NATIVE_ID,
+                    "transfer_remote",
+                    &(REMOTE_DOMAIN, [0xDD; 32], NATIVE_CUSTODY),
+                    NATIVE_CUSTODY + fee,
+                )
+                .expect("an outbound transfer leaves DUSK in custody");
+        }
+        Route::Synthetic => {
+            session
+                .deploy(
+                    WARP_DRC20_BYTECODE,
+                    dusk_vm::ContractData::builder()
+                        .owner(DEPLOYER)
+                        .init_arg(&(
+                            MAILBOX_ID,
+                            *OWNER_ID,
+                            String::from("Wrapped ETH"),
+                            String::from("WETH"),
+                            18u8,
+                            routers,
+                        ))
+                        .contract_id(WARP_DRC20_ID),
+                )
+                .expect("Deploying WarpDrc20 should succeed");
+            give_attacker_tokens(&mut session, CONTRACT_ROUTER, 0, POOL_TOKENS);
+        }
+        Route::CanonicalCollateral => {
+            let holders = [
+                Drc20Account::moonlight(&OWNER_PK),
+                Drc20Account::Contract(REDTEAM_ID),
+            ];
+            session
+                .deploy(
+                    CANONICAL_DRC20_BYTECODE,
+                    dusk_vm::ContractData::builder()
+                        .owner(DEPLOYER)
+                        .init_arg(&CanonicalDrc20ExampleInit {
+                            admin: holders[0],
+                            token: CanonicalDrc20TokenInit {
+                                name: String::from("Canonical Dusk Token"),
+                                symbol: String::from("CDRC20"),
+                                decimals: 9,
+                                initial_balances: holders
+                                    .map(|account| CanonicalDrc20InitBalance {
+                                        account,
+                                        amount: POOL_TOKENS,
+                                    })
+                                    .to_vec(),
+                            },
+                            cap: 0,
+                        })
+                        .contract_id(WARP_DRC20_ID),
+                )
+                .expect("Deploying the pinned canonical DRC20 should succeed");
+            session
+                .deploy(
+                    WARP_DRC20_COLLATERAL_BYTECODE,
+                    dusk_vm::ContractData::builder()
+                        .owner(DEPLOYER)
+                        .init_arg(&(WARP_DRC20_ID, MAILBOX_ID, *OWNER_ID, routers))
+                        .contract_id(WARP_DRC20_COLLATERAL_ID),
+                )
+                .expect("Deploying WarpDrc20Collateral should succeed");
+            run_direct(
+                &mut session,
+                vec![drc20_approve(
+                    Drc20Account::Contract(WARP_DRC20_COLLATERAL_ID),
+                    POOL_TOKENS,
+                )],
+            )
+            .expect("the pool approves the route");
+        }
+        Route::Collateral => unreachable!("contracts bridge the canonical DRC20 here"),
+    }
+    if pool_dusk > 0 {
+        give_contract_dusk(&mut session, REDTEAM_ID, pool_dusk);
+    }
+    session
+}
+
+/// The red-team contract at `contract` takes `amount` DUSK from the
+/// transaction's deposit.
+fn give_contract_dusk(session: &mut TestSession, contract: ContractId, amount: u64) {
+    let deposit = rt_action(TRANSFER_CONTRACT, "deposit", &amount);
+    session
+        .call_public_with_deposit::<_, ()>(
+            &OWNER_SK,
+            contract,
+            "run",
+            &(vec![deposit], true),
+            amount,
+        )
+        .expect("the contract takes the transaction's deposit");
+}
+
+/// What a transfer of `amount` to `POOL_RECIPIENT` on `route` pays the hooks.
+fn transfer_quote(session: &mut TestSession, route: Route, amount: u64) -> u64 {
+    query(
+        session,
+        route.id(),
+        "quote_transfer_remote",
+        &(REMOTE_DOMAIN, POOL_RECIPIENT, amount),
+    )
+}
+
+/// The DUSK a contract sends with a transfer of `amount`: the dispatch fee,
+/// and on the native route the amount.
+fn transfer_value(session: &mut TestSession, route: Route, amount: u64) -> u64 {
+    let fee = transfer_quote(session, route, amount);
+    if matches!(route, Route::Native) {
+        amount + fee
+    } else {
+        fee
+    }
+}
+
+/// The calling contract sends `value` DUSK to `route`'s
+/// `transfer_remote_from_contract` through the transfer contract, with
+/// `data`.
+fn contract_transfer_with(route: Route, value: u64, data: Vec<u8>) -> RtAction {
+    rt_action(
+        TRANSFER_CONTRACT,
+        "contract_to_contract",
+        &ContractToContract {
+            contract: route.id(),
+            value,
+            fn_name: String::from(FROM_CONTRACT),
+            data,
+        },
+    )
+}
+
+/// [`contract_transfer_with`] the payload of a transfer of `amount` to
+/// `POOL_RECIPIENT` on the remote domain.
+fn contract_transfer(route: Route, value: u64, amount: u64) -> RtAction {
+    let data = encode_contract_transfer(REMOTE_DOMAIN, POOL_RECIPIENT, amount);
+    contract_transfer_with(route, value, data.to_vec())
+}
+
+/// The pool makes `actions` in one transaction; any failed call fails it.
+fn pool_run(
+    session: &mut TestSession,
+    actions: Vec<RtAction>,
+) -> Result<CallReceipt<()>, ContractError> {
+    session.call_public::<_, ()>(&OWNER_SK, REDTEAM_ID, "run", &(actions, true))
+}
+
+/// What a contract transfer may change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Books {
+    /// Messages the Mailbox has dispatched, and leaves in the Merkle tree.
+    nonce: u32,
+    leaves: u32,
+    /// The route's dispatch credit, and the DUSK behind everyone's credit.
+    route_credit: u64,
+    mailbox_dusk: u64,
+    pool_dusk: u64,
+    route_dusk: u64,
+    /// What the hooks were paid: the ProtocolFee's and the IGP's DUSK.
+    hooks_dusk: u64,
+    pool_tokens: u64,
+    /// The synthetic token's supply, or the collateral route's custody.
+    backing: u64,
+    /// What the pool still lets the collateral route take.
+    pool_allowance: u64,
+}
+
+fn books(session: &mut TestSession, route: Route) -> Books {
+    let pool = Drc20Account::Contract(REDTEAM_ID);
+    let custody = Drc20Account::Contract(WARP_DRC20_COLLATERAL_ID);
+    let (pool_tokens, backing, pool_allowance) = match route {
+        Route::Native => (0, 0, 0),
+        Route::Synthetic => (
+            warp_drc20_balance_of(session, pool),
+            query(session, WARP_DRC20_ID, "total_supply", &()),
+            0,
+        ),
+        Route::Collateral | Route::CanonicalCollateral => (
+            canonical_drc20_balance_of(session, pool),
+            canonical_drc20_balance_of(session, custody),
+            drc20_allowance(session, pool, custody),
+        ),
+    };
+    let mut dusk = |contract: ContractId| {
+        session
+            .contract_balance(&contract)
+            .expect("contract_balance should succeed")
+    };
+    Books {
+        mailbox_dusk: dusk(MAILBOX_ID),
+        pool_dusk: dusk(REDTEAM_ID),
+        route_dusk: dusk(route.id()),
+        hooks_dusk: dusk(PROTOCOL_FEE_ID) + dusk(IGP_ID),
+        nonce: rt_u32(session, MAILBOX_ID, "nonce"),
+        leaves: rt_u32(session, MERKLE_TREE_HOOK_ID, "count"),
+        route_credit: rt_fee_credit(session, route.id().to_bytes()),
+        pool_tokens,
+        backing,
+        pool_allowance,
+    }
+}
+
+/// The books after the pool bridged `amount` on `route` for `fee`.
+fn books_after_transfer(before: Books, route: Route, amount: u64, fee: u64) -> Books {
+    let common = Books {
+        nonce: before.nonce + 1,
+        leaves: before.leaves + 1,
+        hooks_dusk: before.hooks_dusk + fee,
+        ..before
+    };
+    match route {
+        Route::Native => Books {
+            pool_dusk: before.pool_dusk - amount - fee,
+            route_dusk: before.route_dusk + amount,
+            ..common
+        },
+        Route::Synthetic => Books {
+            pool_dusk: before.pool_dusk - fee,
+            pool_tokens: before.pool_tokens - amount,
+            backing: before.backing - amount,
+            ..common
+        },
+        Route::Collateral | Route::CanonicalCollateral => Books {
+            pool_dusk: before.pool_dusk - fee,
+            pool_tokens: before.pool_tokens - amount,
+            backing: before.backing + amount,
+            pool_allowance: before.pool_allowance - amount,
+            ..common
+        },
+    }
+}
+
+/// The one transfer a receipt carries: `amount` to `POOL_RECIPIENT`, sent by
+/// `route` to its remote router as the Mailbox's message `nonce`. Checks the
+/// `Dispatch` event against the ID the Mailbox stored for that nonce and
+/// against the route's `SentTransferRemote` event, and returns the ID.
+fn assert_one_transfer_dispatched<R>(
+    session: &mut TestSession,
+    receipt: &CallReceipt<R>,
+    route: Route,
+    nonce: u32,
+    amount: u64,
+) -> MessageId {
+    let dispatched: Vec<events::Dispatch> = receipt
+        .events
+        .iter()
+        .filter(|e| e.source == MAILBOX_ID && e.topic == events::Dispatch::TOPIC && !e.reverted)
+        .map(|e| test_session::rkyv_deserialize(&e.data))
+        .collect();
+    assert_eq!(dispatched.len(), 1, "{route:?}: one message");
+    let encoded = &dispatched[0].message;
+    let decoded = message::decode(encoded).expect("the dispatched message should decode");
+    assert_eq!(decoded.nonce, nonce, "{route:?}");
+    assert_eq!(decoded.origin, LOCAL_DOMAIN, "{route:?}");
+    assert_eq!(decoded.sender, route.id().to_bytes(), "{route:?}");
+    assert_eq!(decoded.destination, REMOTE_DOMAIN, "{route:?}");
+    assert_eq!(decoded.recipient, CONTRACT_ROUTER, "{route:?}");
+    assert_eq!(
+        decoded.body,
+        token_message::encode(POOL_RECIPIENT, amount),
+        "{route:?}"
+    );
+    let id = message::id(encoded);
+    assert_eq!(
+        query::<_, MessageId>(session, MAILBOX_ID, "dispatched_id", &(nonce,)),
+        id,
+        "{route:?}"
+    );
+
+    let sent: Vec<events::SentTransferRemote> = receipt
+        .events
+        .iter()
+        .filter(|e| {
+            e.source == route.id() && e.topic == events::SentTransferRemote::TOPIC && !e.reverted
+        })
+        .map(|e| test_session::rkyv_deserialize(&e.data))
+        .collect();
+    assert_eq!(
+        sent,
+        vec![events::SentTransferRemote {
+            destination: REMOTE_DOMAIN,
+            recipient: POOL_RECIPIENT,
+            amount,
+        }],
+        "{route:?}"
+    );
+    id
+}
+
+fn bridged_ids(session: &mut TestSession) -> Vec<MessageId> {
+    query(session, REDTEAM_ID, "bridged", &())
+}
+
+/// A contract bridges its own DUSK or tokens with a dispatch fee due, which
+/// `transfer_remote` can't take from it. It quotes the transfer, sends the
+/// DUSK through the transfer contract, and finds the message at the Mailbox
+/// nonce it read before. The route keeps the amount (native), burns it from
+/// the contract (synthetic) or locks it out of the contract's allowance
+/// (collateral); the fee goes to the hooks and the route's credit stays as
+/// it was.
+#[test]
+fn test_contract_bridges_its_own_dusk_and_tokens_on_every_route() {
+    for route in CONTRACT_ROUTES {
+        let mut session = contract_route_session(route, true, POOL_DUSK);
+        let expected_route_type = match route {
+            Route::Native => RouteType::Native,
+            Route::Synthetic => RouteType::Synthetic,
+            Route::Collateral | Route::CanonicalCollateral => RouteType::Collateral,
+        } as u8;
+        assert_eq!(
+            query::<_, u8>(&mut session, route.id(), "route_type", &()),
+            expected_route_type,
+            "{route:?}"
+        );
+        let native = matches!(route, Route::Native);
+        let amount = 250_000u64;
+        let fee = transfer_quote(&mut session, route, amount);
+        assert!(fee > 1_000, "the protocol fee and the IGP's price");
+        let before = books(&mut session, route);
+        let protocol_fees_before = session.contract_balance(&PROTOCOL_FEE_ID).unwrap();
+
+        let receipt = session
+            .call_public::<_, MessageId>(
+                &OWNER_SK,
+                REDTEAM_ID,
+                "bridge",
+                &(route.id(), native, REMOTE_DOMAIN, POOL_RECIPIENT, amount),
+            )
+            .unwrap_or_else(|e| panic!("{route:?}: the contract's transfer failed: {e}"));
+
+        let id =
+            assert_one_transfer_dispatched(&mut session, &receipt, route, before.nonce, amount);
+        assert_eq!(receipt.data, id, "{route:?}");
+        assert_eq!(bridged_ids(&mut session), vec![id], "{route:?}");
+        assert_eq!(
+            books(&mut session, route),
+            books_after_transfer(before, route, amount, fee),
+            "{route:?}"
+        );
+        assert_eq!(
+            session.contract_balance(&PROTOCOL_FEE_ID).unwrap(),
+            protocol_fees_before + 1_000,
+            "{route:?}"
+        );
+    }
+}
+
+/// The whole flow a pool runs when a message reaches it: the relayer's
+/// `process` calls the pool's `handle`, which claims the transfer a route
+/// holds in escrow for it (native DUSK arrives through its
+/// `receive_native_pending`), quotes the onward transfer, and sends it with
+/// `transfer_remote_from_contract`, which dispatches through the
+/// aggregation of MerkleTreeHook and ProtocolFee and the IGP. One
+/// transaction, on every route.
+#[test]
+fn test_pool_claims_and_bridges_onward_from_handle_on_every_route() {
+    for route in CONTRACT_ROUTES {
+        let mut session = contract_route_session(route, true, POOL_DUSK);
+        let native = matches!(route, Route::Native);
+        let amount = 300_000u64;
+        if matches!(route, Route::CanonicalCollateral) {
+            // Custody for the route to pay the pool's escrow from.
+            let custody = Drc20Account::Contract(WARP_DRC20_COLLATERAL_ID);
+            session
+                .call_public::<_, ()>(
+                    &OWNER_SK,
+                    WARP_DRC20_ID,
+                    "approve",
+                    &Drc20ApproveCall {
+                        spender: custody,
+                        amount,
+                    },
+                )
+                .expect("the owner approves the route");
+            let fee = transfer_quote(&mut session, route, amount);
+            session
+                .call_public_with_deposit::<_, MessageId>(
+                    &OWNER_SK,
+                    WARP_DRC20_COLLATERAL_ID,
+                    "transfer_remote",
+                    &(REMOTE_DOMAIN, [0xDD; 32], amount),
+                    fee,
+                )
+                .expect("the route locks the owner's tokens");
+        }
+        let pool = REDTEAM_ID.to_bytes();
+        session
+            .direct_call::<_, ()>(
+                MAILBOX_ID,
+                "process",
+                &(
+                    Vec::<u8>::new(),
+                    inbound_transfer(route.id(), CONTRACT_ROUTER, 10, pool, amount),
+                ),
+            )
+            .expect("a transfer to the pool waits in escrow");
+        assert_eq!(route.pending(&mut session, pool), amount, "{route:?}");
+        session
+            .direct_call::<_, ()>(
+                REDTEAM_ID,
+                "set_pool",
+                &(route.id(), native, REMOTE_DOMAIN, POOL_RECIPIENT, amount),
+            )
+            .expect("the pool takes its standing order");
+        let fee = transfer_quote(&mut session, route, amount);
+        let before = books(&mut session, route);
+        let (handled, _, received) = rt_counters(&mut session);
+
+        let instruction = redteam_inbound(11, b"send it on");
+        let receipt = session
+            .call_public::<_, ()>(
+                &RELAYER_SK,
+                MAILBOX_ID,
+                "process",
+                &(Vec::<u8>::new(), instruction.clone()),
+            )
+            .unwrap_or_else(|e| panic!("{route:?}: the composed delivery failed: {e}"));
+
+        assert_eq!(delivered_ids(&receipt), vec![message::id(&instruction)]);
+        let claimed: Vec<events::PendingTransferClaimed> = receipt
+            .events
+            .iter()
+            .filter(|e| e.source == route.id() && e.topic == events::PendingTransferClaimed::TOPIC)
+            .map(|e| test_session::rkyv_deserialize(&e.data))
+            .collect();
+        assert_eq!(
+            claimed,
+            vec![events::PendingTransferClaimed {
+                recipient: pool,
+                amount,
+            }],
+            "{route:?}"
+        );
+        assert_eq!(route.pending(&mut session, pool), 0, "{route:?}");
+        assert_eq!(
+            rt_counters(&mut session),
+            (handled + 1, 0, received + if native { amount } else { 0 }),
+            "{route:?}: handled once, and native escrow arrives by callback"
+        );
+        let id =
+            assert_one_transfer_dispatched(&mut session, &receipt, route, before.nonce, amount);
+        assert_eq!(bridged_ids(&mut session), vec![id], "{route:?}");
+
+        // The claim gave the pool what the onward transfer took: only the
+        // fee left it, and the route's custody or supply is where it was.
+        // The collateral route took the tokens out of the pool's allowance.
+        let allowance_spent = if matches!(route, Route::CanonicalCollateral) {
+            amount
+        } else {
+            0
+        };
+        assert_eq!(
+            books(&mut session, route),
+            Books {
+                nonce: before.nonce + 1,
+                leaves: before.leaves + 1,
+                pool_dusk: before.pool_dusk - fee,
+                hooks_dusk: before.hooks_dusk + fee,
+                pool_allowance: before.pool_allowance - allowance_spent,
+                ..before
+            },
+            "{route:?}"
+        );
+    }
+}
+
+/// Only the transfer contract's callback of a real `contract_to_contract`
+/// transfer reaches `transfer_remote_from_contract`. A call that names the
+/// pool as the source, which holds the DUSK and the tokens, is refused from
+/// a query, from a transaction's own call with or without the DUSK as its
+/// deposit, from a contract that calls the route itself, and from a
+/// contract's `init`. A transaction can't have the transfer contract make
+/// the transfer either. And a contract's own transfer only ever spends its
+/// own tokens: one with none can't bridge the pool's.
+#[test]
+fn test_contract_transfer_rejects_forged_calls_on_every_route() {
+    for route in CONTRACT_ROUTES {
+        let mut session = contract_route_session(route, true, POOL_DUSK);
+        let amount = 1_000u64;
+        let value = transfer_value(&mut session, route, amount);
+        let before = books(&mut session, route);
+        let data = encode_contract_transfer(REMOTE_DOMAIN, POOL_RECIPIENT, amount).to_vec();
+        let forged = ReceiveFromContract {
+            contract: REDTEAM_ID,
+            value,
+            data: data.clone(),
+        };
+
+        assert_contract_panic(
+            session.direct_call::<_, ()>(route.id(), FROM_CONTRACT, &forged),
+            UNAUTHENTICATED_TRANSFER,
+        );
+        for deposit in [0, value] {
+            assert_contract_panic(
+                session.call_public_with_deposit::<_, ()>(
+                    &OWNER_SK,
+                    route.id(),
+                    FROM_CONTRACT,
+                    &forged,
+                    deposit,
+                ),
+                UNAUTHENTICATED_TRANSFER,
+            );
+        }
+        assert_contract_panic_contains(
+            pool_run(
+                &mut session,
+                vec![rt_action(route.id(), FROM_CONTRACT, &forged)],
+            ),
+            UNAUTHENTICATED_TRANSFER,
+        );
+        let from_init = rt_deploy_at(
+            &mut session,
+            BYSTANDER_ID,
+            vec![rt_action(route.id(), FROM_CONTRACT, &forged)],
+        );
+        match from_init {
+            Err(VMError::Panic(reason)) => {
+                assert!(reason.contains(UNAUTHENTICATED_TRANSFER), "{reason}");
+            }
+            other => panic!("{route:?}: a forged call from init should panic: {other:?}"),
+        }
+
+        // The transfer contract as the transaction's target would be both
+        // the caller and the source of the transfer. It refuses that
+        // itself, before the route's own check of the source.
+        assert_contract_panic(
+            session.call_public::<_, ()>(
+                &OWNER_SK,
+                TRANSFER_CONTRACT,
+                "contract_to_contract",
+                &ContractToContract {
+                    contract: route.id(),
+                    value: 0,
+                    fn_name: String::from(FROM_CONTRACT),
+                    data,
+                },
+            ),
+            "Cannot be called directly by the transfer contract",
+        );
+        assert_eq!(books(&mut session, route), before, "{route:?}");
+
+        // A contract with DUSK of its own and none of the token.
+        rt_deploy_at(&mut session, BYSTANDER_ID, Vec::new())
+            .expect("Deploying the bystander should succeed");
+        give_contract_dusk(&mut session, BYSTANDER_ID, POOL_DUSK);
+        let own_transfer = session.call_public::<_, ()>(
+            &OWNER_SK,
+            BYSTANDER_ID,
+            "run",
+            &(vec![contract_transfer(route, value, amount)], true),
+        );
+        match route {
+            // Its DUSK is its own to bridge.
+            Route::Native => {
+                own_transfer.expect("a contract bridges its own DUSK");
+                assert_eq!(
+                    books(&mut session, route),
+                    Books {
+                        pool_dusk: before.pool_dusk,
+                        ..books_after_transfer(before, route, amount, value - amount)
+                    }
+                );
+            }
+            Route::Synthetic => {
+                assert_contract_panic_contains(
+                    own_transfer,
+                    "WarpDrc20: insufficient balance to burn",
+                );
+                assert_eq!(books(&mut session, route), before);
+            }
+            _ => {
+                assert_contract_panic_contains(
+                    own_transfer,
+                    "WarpCollateral: transfer_from failed",
+                );
+                assert_eq!(books(&mut session, route), before);
+            }
+        }
+    }
+}
+
+/// The payload is the 48 tagged bytes and nothing else: empty, one byte
+/// short, one byte long, another tag, a token message body and an archived
+/// tuple of the same fields are all refused, with the right DUSK attached.
+#[test]
+fn test_contract_transfer_rejects_malformed_payloads_on_every_route() {
+    for route in CONTRACT_ROUTES {
+        let mut session = contract_route_session(route, true, POOL_DUSK);
+        let amount = 1_000u64;
+        let value = transfer_value(&mut session, route, amount);
+        let before = books(&mut session, route);
+        let good = encode_contract_transfer(REMOTE_DOMAIN, POOL_RECIPIENT, amount).to_vec();
+        let with_tag = |tag: &[u8; 4]| {
+            let mut data = good.clone();
+            data[..4].copy_from_slice(tag);
+            data
+        };
+        let mut trailing = good.clone();
+        trailing.push(0);
+        let malformed: Vec<(&str, Vec<u8>)> = vec![
+            ("empty", Vec::new()),
+            ("short", good[..good.len() - 1].to_vec()),
+            ("trailing byte", trailing),
+            ("no tag", good[4..].to_vec()),
+            ("zero tag", with_tag(&[0; 4])),
+            ("lowercase tag", with_tag(b"hlwr")),
+            ("reversed tag", with_tag(b"RWLH")),
+            (
+                "token message",
+                token_message::encode(POOL_RECIPIENT, amount),
+            ),
+            (
+                "archived tuple",
+                test_session::rkyv_serialize(&(REMOTE_DOMAIN, POOL_RECIPIENT, amount)),
+            ),
+        ];
+        for (name, data) in malformed {
+            assert_contract_panic_contains(
+                pool_run(
+                    &mut session,
+                    vec![contract_transfer_with(route, value, data)],
+                ),
+                INVALID_TRANSFER_DATA,
+            );
+            assert_eq!(books(&mut session, route), before, "{route:?} {name}");
+        }
+
+        pool_run(
+            &mut session,
+            vec![contract_transfer_with(route, value, good)],
+        )
+        .unwrap_or_else(|e| panic!("{route:?}: the well-formed payload failed: {e}"));
+        assert_eq!(
+            books(&mut session, route).nonce,
+            before.nonce + 1,
+            "{route:?}"
+        );
+    }
+}
+
+/// A transfer brings exactly what it costs: the dispatch fee, and on the
+/// native route the amount too. One LUX less would be made up from the
+/// native route's custody or leave the dispatch to the route's own credit,
+/// and one LUX more would be stranded in the route, so both are refused.
+/// So are a zero amount, a zero recipient, a destination with no router,
+/// and on the native route an amount whose sum with the fee overflows.
+#[test]
+fn test_contract_transfer_takes_exactly_its_value_on_every_route() {
+    for route in CONTRACT_ROUTES {
+        let mut session = contract_route_session(route, true, POOL_DUSK);
+        let name = route.name();
+        // Credit of the route's own, which a transfer must not spend.
+        let sponsored = 2 * MIN_NEW_PAYER_CREDIT;
+        session
+            .call_public_with_deposit::<_, ()>(
+                &OWNER_SK,
+                MAILBOX_ID,
+                "fund_dispatch",
+                &(route.id().to_bytes(), sponsored),
+                sponsored,
+            )
+            .expect("the route's own credit should be funded");
+        let amount = 1_000u64;
+        let fee = transfer_quote(&mut session, route, amount);
+        let value = transfer_value(&mut session, route, amount);
+        let before = books(&mut session, route);
+        assert_eq!(before.route_credit, sponsored);
+
+        for wrong in [value - 1, value + 1, 0] {
+            assert_contract_panic_contains(
+                pool_run(&mut session, vec![contract_transfer(route, wrong, amount)]),
+                &format!("{name}: value must equal"),
+            );
+            assert_eq!(books(&mut session, route), before, "{route:?} {wrong}");
+        }
+
+        let payload = |destination: u32, recipient: H256, amount: u64| {
+            encode_contract_transfer(destination, recipient, amount).to_vec()
+        };
+        for (data, reason) in [
+            (
+                payload(REMOTE_DOMAIN, POOL_RECIPIENT, 0),
+                "amount must be > 0",
+            ),
+            (
+                payload(REMOTE_DOMAIN, [0; 32], amount),
+                "recipient cannot be zero",
+            ),
+            (
+                payload(REMOTE_DOMAIN + 1, POOL_RECIPIENT, amount),
+                "no router enrolled for destination",
+            ),
+        ] {
+            assert_contract_panic_contains(
+                pool_run(
+                    &mut session,
+                    vec![contract_transfer_with(route, value, data)],
+                ),
+                &format!("{name}: {reason}"),
+            );
+            assert_eq!(books(&mut session, route), before, "{route:?} {reason}");
+        }
+
+        if matches!(route, Route::Native) {
+            for (overflowing, reason) in [
+                (u64::MAX - fee + 1, "WarpNative: transfer value overflow"),
+                // The largest sum that fits is far more than the pool sent.
+                (u64::MAX - fee, "WarpNative: value must equal"),
+            ] {
+                assert_contract_panic_contains(
+                    pool_run(
+                        &mut session,
+                        vec![contract_transfer(route, value, overflowing)],
+                    ),
+                    reason,
+                );
+                assert_eq!(books(&mut session, route), before);
+            }
+        }
+
+        let receipt = pool_run(&mut session, vec![contract_transfer(route, value, amount)])
+            .unwrap_or_else(|e| panic!("{route:?}: the exact value failed: {e}"));
+        assert_one_transfer_dispatched(&mut session, &receipt, route, before.nonce, amount);
+        assert_eq!(
+            books(&mut session, route),
+            books_after_transfer(before, route, amount, fee),
+            "{route:?}: the route's own credit is untouched"
+        );
+    }
+}
+
+/// A dispatch that fails after the route has the contract's DUSK and tokens
+/// undoes all of it. The route's owner nominates a hook that quotes 7,000
+/// LUX and then fails in `post_dispatch`: the contract keeps its DUSK and
+/// tokens, the route's custody, supply and credit stay as they were, and no
+/// message is dispatched. Once the hook works, the same transfer goes
+/// through and pays it.
+#[test]
+fn test_contract_transfer_rolls_back_when_a_hook_fails_on_every_route() {
+    const HOOK_FEE: u64 = 7_000;
+    for route in CONTRACT_ROUTES {
+        let mut session = contract_route_session(route, true, POOL_DUSK);
+        rt_deploy_at(&mut session, ROUTE_HOOK_ID, Vec::new())
+            .expect("Deploying the route's hook should succeed");
+        let configure_hook = |session: &mut TestSession, fails: bool| {
+            session
+                .direct_call::<_, ()>(
+                    ROUTE_HOOK_ID,
+                    "configure",
+                    &(RT_POST, Vec::<RtAction>::new(), fails),
+                )
+                .expect("hook configuration should succeed");
+        };
+        session
+            .direct_call::<_, ()>(
+                ROUTE_HOOK_ID,
+                "set_returns",
+                &(HOOK_FEE, ContractId::from_bytes([0; 32])),
+            )
+            .expect("hook configuration should succeed");
+        configure_hook(&mut session, true);
+        session
+            .call_public::<_, ()>(&OWNER_SK, route.id(), "set_hook", &(ROUTE_HOOK_ID,))
+            .expect("the route's owner nominates the hook");
+
+        let amount = 40_000u64;
+        let fee = transfer_quote(&mut session, route, amount);
+        assert_eq!(fee, 1_000 + HOOK_FEE, "the protocol fee and the hook's");
+        let value = transfer_value(&mut session, route, amount);
+        let before = books(&mut session, route);
+
+        assert_contract_panic_contains(
+            pool_run(&mut session, vec![contract_transfer(route, value, amount)]),
+            "Mailbox: hook post_dispatch failed",
+        );
+        assert_eq!(books(&mut session, route), before, "{route:?}");
+        assert_eq!(session.contract_balance(&ROUTE_HOOK_ID).unwrap(), 0);
+
+        configure_hook(&mut session, false);
+        let receipt = pool_run(&mut session, vec![contract_transfer(route, value, amount)])
+            .unwrap_or_else(|e| panic!("{route:?}: the transfer failed with a working hook: {e}"));
+        assert_one_transfer_dispatched(&mut session, &receipt, route, before.nonce, amount);
+        assert_eq!(
+            books(&mut session, route),
+            Books {
+                // The nominated hook was paid instead of the IGP.
+                hooks_dusk: before.hooks_dusk + 1_000,
+                ..books_after_transfer(before, route, amount, fee)
+            },
+            "{route:?}"
+        );
+        assert_eq!(session.contract_balance(&ROUTE_HOOK_ID).unwrap(), HOOK_FEE);
+    }
+}
+
+/// With no dispatch fee a contract can call `transfer_remote` itself, as
+/// before, and that is the only way for one with no balance entry in the
+/// transfer contract: the transfer contract refuses a transfer, even of
+/// nothing, without an existing entry (`Caller must have a balance`). Once
+/// the contract has a balance entry — whether holding DUSK or holding
+/// zero — a transfer of zero DUSK to `transfer_remote_from_contract`
+/// succeeds. Either way the route's own credit is untouched and the Mailbox
+/// receives nothing.
+#[test]
+fn test_zero_fee_contract_transfers_on_token_routes() {
+    for route in [Route::Synthetic, Route::CanonicalCollateral] {
+        let mut session = contract_route_session(route, false, 0);
+        let sponsored = 2 * MIN_NEW_PAYER_CREDIT;
+        session
+            .call_public_with_deposit::<_, ()>(
+                &OWNER_SK,
+                MAILBOX_ID,
+                "fund_dispatch",
+                &(route.id().to_bytes(), sponsored),
+                sponsored,
+            )
+            .expect("the route's own credit should be funded");
+        let amount = 1_000u64;
+        assert_eq!(transfer_quote(&mut session, route, amount), 0);
+        let mut expected = books(&mut session, route);
+        assert_eq!(expected.pool_dusk, 0);
+        assert_eq!(expected.route_credit, sponsored);
+
+        // A contract with no DUSK balance can't make a transfer of nothing.
+        assert_contract_panic_contains(
+            pool_run(&mut session, vec![contract_transfer(route, 0, amount)]),
+            "Caller must have a balance",
+        );
+        assert_eq!(books(&mut session, route), expected, "{route:?}");
+
+        // So `bridge` calls `transfer_remote`, as any contract could before.
+        let direct = session
+            .call_public::<_, MessageId>(
+                &OWNER_SK,
+                REDTEAM_ID,
+                "bridge",
+                &(route.id(), false, REMOTE_DOMAIN, POOL_RECIPIENT, amount),
+            )
+            .unwrap_or_else(|e| panic!("{route:?}: the direct transfer failed: {e}"));
+        let id =
+            assert_one_transfer_dispatched(&mut session, &direct, route, expected.nonce, amount);
+        assert_eq!(direct.data, id);
+        expected = books_after_transfer(expected, route, amount, 0);
+        assert_eq!(books(&mut session, route), expected, "{route:?}");
+
+        // With a DUSK balance, however small, the transfer of nothing goes
+        // through the transfer contract. Any DUSK with it is refused.
+        give_contract_dusk(&mut session, REDTEAM_ID, 1);
+        expected.pool_dusk = 1;
+        assert_contract_panic_contains(
+            pool_run(&mut session, vec![contract_transfer(route, 1, amount)]),
+            &format!("{}: value must equal the dispatch fee", route.name()),
+        );
+        assert_eq!(books(&mut session, route), expected, "{route:?}");
+        let receipt = pool_run(&mut session, vec![contract_transfer(route, 0, amount)])
+            .unwrap_or_else(|e| panic!("{route:?}: the transfer of no DUSK failed: {e}"));
+        assert_one_transfer_dispatched(&mut session, &receipt, route, expected.nonce, amount);
+        expected = books_after_transfer(expected, route, amount, 0);
+        assert_eq!(books(&mut session, route), expected, "{route:?}");
+        assert_eq!(expected.route_credit, sponsored);
+
+        // Spending the contract's balance back down to zero leaves its entry
+        // in the transfer contract, so a zero-value callback still succeeds.
+        pool_run(
+            &mut session,
+            vec![rt_action(
+                TRANSFER_CONTRACT,
+                "contract_to_account",
+                &ContractToAccount {
+                    account: *OWNER_PK,
+                    value: 1,
+                },
+            )],
+        )
+        .expect("spending the contract's 1 LUX back to zero should succeed");
+        expected.pool_dusk = 0;
+        assert_eq!(books(&mut session, route), expected, "{route:?}");
+        let receipt = pool_run(&mut session, vec![contract_transfer(route, 0, amount)])
+            .unwrap_or_else(|e| {
+                panic!("{route:?}: zero-value transfer with zero-balance entry failed: {e}")
+            });
+        assert_one_transfer_dispatched(&mut session, &receipt, route, expected.nonce, amount);
+        expected = books_after_transfer(expected, route, amount, 0);
+        assert_eq!(books(&mut session, route), expected, "{route:?}");
+        assert_eq!(expected.route_credit, sponsored);
+    }
+}
+
+/// The collateral route pulls a contract's tokens out of the allowance the
+/// contract gave it, and takes them only if exactly the amount arrives.
+/// With an allowance one token short the transfer reverts and the contract
+/// keeps its DUSK; with the allowance restored it goes through.
+#[test]
+fn test_collateral_contract_transfer_needs_the_contracts_allowance() {
+    let route = Route::CanonicalCollateral;
+    let custody = Drc20Account::Contract(WARP_DRC20_COLLATERAL_ID);
+    let mut session = contract_route_session(route, true, POOL_DUSK);
+    let amount = 500u64;
+    let value = transfer_value(&mut session, route, amount);
+    let approve = |session: &mut TestSession, allowance: u64| {
+        run_direct(session, vec![drc20_approve(custody, allowance)])
+            .expect("the pool sets the route's allowance");
+    };
+
+    for allowance in [0, amount - 1] {
+        approve(&mut session, allowance);
+        let before = books(&mut session, route);
+        assert_contract_panic_contains(
+            pool_run(&mut session, vec![contract_transfer(route, value, amount)]),
+            "WarpCollateral: transfer_from failed",
+        );
+        assert_eq!(books(&mut session, route), before, "allowance {allowance}");
+    }
+
+    approve(&mut session, amount);
+    let before = books(&mut session, route);
+    let receipt = pool_run(&mut session, vec![contract_transfer(route, value, amount)])
+        .expect("the approved transfer should succeed");
+    assert_one_transfer_dispatched(&mut session, &receipt, route, before.nonce, amount);
+    let after = books(&mut session, route);
+    assert_eq!(after, books_after_transfer(before, route, amount, value));
+    assert_eq!(after.pool_allowance, 0);
+}
+
+/// [`session_with_callback_token_route`], with a LUX of DUSK for the
+/// attacker contract, so that the transfer contract takes its transfers of
+/// no DUSK: the fixture's hooks charge nothing.
+fn session_with_callback_token_route_and_attacker_dusk(
+    route_bytecode: &[u8],
+    fee_bps: u16,
+) -> TestSession {
+    let mut session = session_with_callback_token_route(route_bytecode, fee_bps);
+    give_contract_dusk(&mut session, REDTEAM_ID, 1);
+    session
+}
+
+/// The MEDIUM-13 attack through the new entry point: the attacker sends 100
+/// with `transfer_remote_from_contract`, and from the token's callback,
+/// while the route's `transfer_from` is still running, sends 9 the same way
+/// and 1 more with `transfer_remote`. Those two pay no token fee, and land
+/// in custody between the outer transfer's before and after balances.
+fn attempt_fee_token_reentry_from_contract(
+    session: &mut TestSession,
+) -> Result<CallReceipt<()>, ContractError> {
+    rt_configure(
+        session,
+        RT_TOKENS_TO_SEND,
+        vec![
+            contract_transfer(Route::Collateral, 0, 9),
+            collateral_transfer(1),
+        ],
+        false,
+    );
+    session.direct_call::<_, ()>(
+        REDTEAM_ID,
+        "run",
+        &(vec![contract_transfer(Route::Collateral, 0, 100)], true),
+    )
+}
+
+/// Without the guard, the attack works through `transfer_remote_from_contract`
+/// as it did through `transfer_remote`: the route dispatches 110 tokens'
+/// worth of remote mints and holds 100.
+#[test]
+fn redteam_unguarded_collateral_route_mints_unbacked_tokens_on_contract_transfer_reentry() {
+    let mut session = session_with_callback_token_route_and_attacker_dusk(
+        UNGUARDED_COLLATERAL_BYTECODE,
+        TEN_PERCENT_FEE,
+    );
+    let custody = Drc20Account::Contract(WARP_DRC20_COLLATERAL_ID);
+
+    let receipt = attempt_fee_token_reentry_from_contract(&mut session)
+        .expect("without the guard, the nested transfers satisfy both custody checks");
+
+    assert_eq!(dispatched_token_amounts(&receipt), vec![9, 1, 100]);
+    assert_eq!(rt_u32(&mut session, MAILBOX_ID, "nonce"), 3);
+    assert_eq!(callback_token_balance(&mut session, custody), 100);
+    assert_eq!(
+        callback_token_balance(&mut session, Drc20Account::Contract(REDTEAM_ID)),
+        ATTACKER_TOKENS - 110
+    );
+}
+
+/// With the guard, which `transfer_remote_from_contract` takes before its
+/// first call to another contract, the nested transfers are refused and the
+/// outer transfer's custody check reverts the whole call: a token that
+/// takes a fee can't be bridged by a contract either. The guard is released
+/// afterwards, and a transfer small enough to pay no fee still works.
+#[test]
+fn redteam_collateral_route_rejects_fee_token_reentry_on_contract_transfer() {
+    let mut session = session_with_callback_token_route_and_attacker_dusk(
+        WARP_DRC20_COLLATERAL_BYTECODE,
+        TEN_PERCENT_FEE,
+    );
+    let custody = Drc20Account::Contract(WARP_DRC20_COLLATERAL_ID);
+    let attacker = Drc20Account::Contract(REDTEAM_ID);
+
+    assert_contract_panic_contains(
+        attempt_fee_token_reentry_from_contract(&mut session),
+        "WarpCollateral: transfer_from did not deliver exact collateral",
+    );
+    assert_eq!(rt_u32(&mut session, MAILBOX_ID, "nonce"), 0);
+    assert_eq!(callback_token_balance(&mut session, custody), 0);
+    assert_eq!(
+        callback_token_balance(&mut session, attacker),
+        ATTACKER_TOKENS
+    );
+
+    // With no callback at all, a transfer that pays the token's fee is
+    // still refused, and one that pays none goes through.
+    rt_configure(&mut session, RT_TOKENS_TO_SEND, Vec::new(), false);
+    assert_contract_panic_contains(
+        session.direct_call::<_, ()>(
+            REDTEAM_ID,
+            "run",
+            &(vec![contract_transfer(Route::Collateral, 0, 100)], true),
+        ),
+        "WarpCollateral: transfer_from did not deliver exact collateral",
+    );
+    let receipt = session
+        .direct_call::<_, ()>(
+            REDTEAM_ID,
+            "run",
+            &(vec![contract_transfer(Route::Collateral, 0, 9)], true),
+        )
+        .expect("the guard was released with the failed call");
+    assert_eq!(dispatched_token_amounts(&receipt), vec![9]);
+    assert_eq!(callback_token_balance(&mut session, custody), 9);
+    assert_eq!(
+        callback_token_balance(&mut session, attacker),
+        ATTACKER_TOKENS - 9
+    );
+}
+
+/// The guard itself refuses the nested calls, whichever entry point is
+/// outside and whichever inside. With a token that takes no fee the outer
+/// transfer completes, so its receipt shows why each nested one failed.
+#[test]
+fn test_collateral_route_guard_covers_contract_transfers_both_ways() {
+    let mut session =
+        session_with_callback_token_route_and_attacker_dusk(WARP_DRC20_COLLATERAL_BYTECODE, 0);
+    let custody = Drc20Account::Contract(WARP_DRC20_COLLATERAL_ID);
+    let nested = vec![
+        contract_transfer(Route::Collateral, 0, 10),
+        collateral_transfer(10),
+    ];
+    let mut locked = 0;
+    for outer in [
+        contract_transfer(Route::Collateral, 0, 100),
+        collateral_transfer(100),
+    ] {
+        rt_configure(&mut session, RT_TOKENS_TO_SEND, nested.clone(), false);
+        let receipt = session
+            .direct_call::<_, ()>(REDTEAM_ID, "run", &(vec![outer], true))
+            .expect("the outer transfer completes");
+        assert_rt_failures(
+            &receipt,
+            &[
+                ("contract_to_contract", GUARD_REFUSAL),
+                ("transfer_remote", GUARD_REFUSAL),
+            ],
+        );
+        assert_eq!(dispatched_token_amounts(&receipt), vec![100]);
+        locked += 100;
+        assert_eq!(callback_token_balance(&mut session, custody), locked);
+    }
+
+    // On their own, the nested calls go through.
+    rt_configure(&mut session, RT_TOKENS_TO_SEND, Vec::new(), false);
+    let receipt = session
+        .direct_call::<_, ()>(REDTEAM_ID, "run", &(nested, true))
+        .expect("each call works outside another route call");
+    assert_eq!(dispatched_token_amounts(&receipt), vec![10, 10]);
+    assert_eq!(callback_token_balance(&mut session, custody), locked + 20);
 }
